@@ -49,6 +49,9 @@ typedef struct spu_lifted_thread_result {
  * decides between real SPU execution and the fallback/interpreter paths. */
 int spu_lifted_thread_available(uint32_t entry);
 
+/* Copy the four lv2 thread arguments to the preferred doublewords of r3–r6. */
+void spu_thread_set_argument_registers(struct spu_context* ctx, const uint64_t args[4]);
+
 /* Bring `ctx` up to the state lv2 hands a freshly started SPU thread: image
  * deployed into local store, arguments in r3..r6, pc at the entry, and the
  * image id the registry keys dispatch on. Zeroes `ctx` first, so it may be a

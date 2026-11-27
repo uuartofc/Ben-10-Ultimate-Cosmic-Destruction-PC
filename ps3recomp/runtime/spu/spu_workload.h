@@ -91,6 +91,13 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
 int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
                       uint32_t job_ea, uint32_t job_desc_size);
 
+/* Candidate integrations that must distinguish a returned job from a stopped
+ * or failed job use this stricter form. The original runner keeps its legacy
+ * behavior. Success requires the staged job to reach a manager return (LS 0
+ * after execution, or the planted return link), without an assertion/STOP. */
+int spu_run_spurs_job_checked(spu_lifted_entry_fn entry, int image_id,
+                             uint32_t job_ea, uint32_t job_desc_size);
+
 /* Fingerprint `image`, look up its lifted entry, and run it as a SPURS jobchain
  * job via spu_run_spurs_job. Runs SYNCHRONOUSLY on the caller's thread: a job
  * is not persistent (it runs to completion and returns to the manager), and a
@@ -128,6 +135,14 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
  * waiting on PPU-side signals (running them inline deadlocks). */
 int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
                                 uint32_t args_ea);
+
+/* Gate task creation until the guest TaskInfo and taskId have been committed.
+ * Bracket the reservation and dispatch on the same PPU thread. */
+void spu_taskset_admission_lock(void);
+void spu_taskset_admission_unlock(void);
+int spu_workload_dispatch_task_async(const uint8_t* image, uint32_t image_size,
+                                     uint32_t args_ea, uint32_t taskset_ea,
+                                     uint32_t taskid);
 
 /* Number of currently registered lifted SPU binaries (diagnostics/tests). */
 unsigned spu_workload_count(void);

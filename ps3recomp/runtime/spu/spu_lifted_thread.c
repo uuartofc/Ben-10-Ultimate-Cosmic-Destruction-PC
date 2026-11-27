@@ -69,6 +69,15 @@ int spu_lifted_thread_available(uint32_t entry)
     return spu_have_function(entry & SPU_LS_MASK);
 }
 
+void spu_thread_set_argument_registers(spu_context* ctx, const uint64_t args[4])
+{
+    /* The high word of the preferred doubleword is the preferred word. */
+    for (int a = 0; a < 4; a++) {
+        ctx->gpr[3 + a]._u32[0] = (uint32_t)(args[a] >> 32);
+        ctx->gpr[3 + a]._u32[1] = (uint32_t)args[a];
+    }
+}
+
 void spu_lifted_thread_setup(spu_context* ctx, const spu_lifted_thread_desc* d)
 {
     if (!ctx || !d) return;
@@ -91,14 +100,7 @@ void spu_lifted_thread_setup(spu_context* ctx, const spu_lifted_thread_desc* d)
 
     if (d->img_ea) spu_deploy_image(ctx, d->img_ea);
 
-    /* sys_spu_thread_argument is four u64s and lv2 puts each in the preferred
-     * doubleword of r3..r6 (RPCS3 sys_spu.cpp: gpr[3+i] = from64(0, arg[i])).
-     * Lane 0 is the preferred word here, so the u64 occupies lanes 0 and 1 and
-     * the rest of the register is zero, which memset already did. */
-    for (int a = 0; a < 4; a++) {
-        ctx->gpr[3 + a]._u32[0] = (uint32_t)(d->args[a] >> 32);
-        ctx->gpr[3 + a]._u32[1] = (uint32_t)d->args[a];
-    }
+    spu_thread_set_argument_registers(ctx, d->args);
 
     /* r1 is deliberately left at 0: an SPU image's own crt sets its stack up,
      * and lv2 does not. The job helpers in spu_lifted_job.h do seed it, because

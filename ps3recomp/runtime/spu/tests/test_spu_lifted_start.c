@@ -758,6 +758,43 @@ static void test_nonzero_link_return(void)
     free(ctx);
 }
 
+static void test_interpreted_thread_arguments(void)
+{
+    const uint64_t arguments[] = {
+        0x0112233400000000ull, 0x45566778899AABBCull,
+        0x00000000DDEEFF11ull, 0xBADCAFE012345678ull,
+    };
+    build_guest_image();
+    wr_be32(IMG_EA + 4, IMG_CODE_LS);
+    for (uint32_t i = 0; i < 4; ++i) {
+        /* stqa r3..r6, successive 16-byte slots, then stop after all stores. */
+        const uint32_t result = RESULT_LS + i * 16;
+        wr_be32(IMG_CODE_EA + i * 4, (0x41u << 23) | ((result >> 2) << 7) | (3u + i));
+        wr_be64(ARGS0_EA + i * 8, arguments[i]);
+    }
+    wr_be32(IMG_CODE_EA + 16, 0x3FFF);
+
+    CHECK(call(sys_spu_thread_group_create_handler, OUT_EA, 1, 250, 0, 0, 0) == 0);
+    const uint32_t group = rd_be32(OUT_EA);
+    CHECK(call(sys_spu_thread_initialize_handler, OUT_EA, group, 0, IMG_EA, 0, ARGS0_EA) == 0);
+    const uint32_t tid = rd_be32(OUT_EA);
+
+    /* The caller can reuse its argument block as soon as initialize returns. */
+    memset(g_guest_mem + ARGS0_EA, 0xFF, sizeof arguments);
+    CHECK(spu_interp_fallback(tid, ARGS0_EA, 0, NULL) == 0x3FFF);
+    const uint8_t* ls = spu_thread_get_local_store(tid);
+    if (ls) {
+        for (uint32_t i = 0; i < 4; ++i) {
+            wr_be64(ARGS0_EA + i * 8, arguments[i]);
+            check(memcmp(ls + RESULT_LS + i * 16, g_guest_mem + ARGS0_EA + i * 8, 8) == 0,
+                  "interpreter preserves the captured argument word order");
+        }
+    } else {
+        check(0, "interpreter local store exists");
+    }
+    CHECK(call(sys_spu_thread_group_destroy_handler, group, 0, 0, 0, 0, 0) == 0);
+}
+
 int main(void)
 {
     printf("SPU lifted thread-group start\n");
@@ -792,6 +829,7 @@ int main(void)
     }
     vm_base = g_guest_mem;
     test_short_dma_lists();
+    test_interpreted_thread_arguments();
 
     /* Ask for the group-start diagnostic that reads one title's SPURS instance
      * at a fixed 0x40009D00, a thousand times past the end of this arena, so

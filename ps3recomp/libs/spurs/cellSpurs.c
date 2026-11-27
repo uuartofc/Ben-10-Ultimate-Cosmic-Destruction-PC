@@ -999,6 +999,14 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
         return CELL_SPURS_TASK_ERROR_STAT;
     }
 
+    const uint8_t* host_elf = GUEST_PTR(elf, const uint8_t*);
+    const size_t sz = spu_elf_image_size(host_elf, 2u * 1024 * 1024);
+    if (!sz) {
+        fprintf(stderr, "[cellSpurs] CreateTask REJECT invalid image (elf=0x%08X)\n",
+                elf_ea);
+        return (s32)0x80410902u; /* guest CELL_SPURS_TASK_ERROR_INVAL */
+    }
+
     /* Find a free task slot IN THIS TASKSET: the first task id whose bit in the
      * taskset's enabled bitset (+0x30, 128 bits, task 0 = MSB) is clear. Task
      * exit clears that bit (spu_taskset_task_exited), so ids recycle the way
@@ -1012,10 +1020,20 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
     /* The search and the enabled bit are one atomic step: a task exiting between
      * a plain read and the later bit set got its enabled bit back with no task
      * behind it, so cellSpursJoinTask2 on that id never returned. */
+    spu_taskset_admission_lock();
     u32 free_slot = spurs_taskset_take_slot(taskset_ea, CELL_SPURS_MAX_TASK);
     if (free_slot < CELL_SPURS_MAX_TASK) {
         u32 i = free_slot;
         {
+            if (!spu_workload_dispatch_task_async(host_elf, (uint32_t)sz,
+                                                 context_ea, taskset_ea, i)) {
+                spurs_taskset_bitset_update(taskset_ea + CSTS_ENABLED, i, 0);
+                spu_taskset_admission_unlock();
+                fprintf(stderr, "[cellSpurs] ADMISSION_REJECT taskset=0x%08X task=%u "
+                                "elf=0x%08X rc=0x8041090F\n", taskset_ea, i, elf_ea);
+                return (s32)0x8041090Fu; /* guest CELL_SPURS_TASK_ERROR_STAT */
+            }
+
             s_tasks[i].in_use = 1;
             s_tasks[i].id = s_next_task_id++;
             s_tasks[i].active = 1;
@@ -1034,14 +1052,11 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
              * spurs_taskset_add_task() sets as the taskset's bitset bit and
              * what spu_taskset_signal_task() looks up, so the id the guest
              * signals with has to be the same number. */
-            if (taskId) vm_write32((u32)(uintptr_t)taskId, i);
             (void)taskId_h;
 
             /* Register the task in the REAL BE taskset: writes task_info[slot]
              * (args/elf/context/ls_pattern) + sets enabled+ready bits so the PM's
              * SELECT_TASK picks it. Slot index i = the SPURS taskId (bitset bit). */
-            { extern void spu_taskset_mark_running(uint32_t, uint32_t);
-              spu_taskset_mark_running(taskset_ea, i); }
             { extern void spu_taskset2_set_exit(uint32_t, uint32_t, int, uint32_t);
               spu_taskset2_set_exit(taskset_ea, i, 0, 0); }   /* fresh entry for a recycled id */
             spurs_taskset_add_task(taskset_ea, i, (uint64_t)elf_ea,
@@ -1105,32 +1120,12 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
                 fflush(stderr);
             }
 
-            /* Run the task's SPU program if a lifted build is registered for it.
-             * The registry maps the task ELF (by content fingerprint) to its
-             * pre-lifted native entry; dispatch loads the ELF into a local store
-             * and runs it with the task arg in r3. INERT until the title
-             * registers its lifted SPU set: an unregistered image MISSes and
-             * returns 0, preserving the prior "track only" behaviour.
-             *
-             * NOTE: dispatch is synchronous (runs to completion inline). That
-             * suits create+join task patterns; a workload/taskset whose SPU job
-             * waits on concurrent PPU-side signals will want the async lv2
-             * SPU-thread path instead — wired when a title exercises it. */
-            if (elf) {
-                /* elf/context are guest effective addresses; translate the image
-                 * pointer to host memory for fingerprint+load, but keep context
-                 * as the guest EA (the SPU job's DMA uses guest EAs / r3). */
-                const uint8_t* host_elf = GUEST_PTR(elf, const uint8_t*);
-                size_t sz = spu_elf_image_size(host_elf, 2u * 1024 * 1024);
-                if (sz)
-                    /* Async: SPURS tasks are persistent workers — running them
-                     * inline would block this PPU thread forever (deadlock). */
-                    spu_workload_dispatch_async(host_elf, (uint32_t)sz,
-                                                (uint32_t)(uintptr_t)context);
-            }
+            if (taskId) vm_write32((u32)(uintptr_t)taskId, i);
+            spu_taskset_admission_unlock();
             return CELL_OK;
         }
     }
+    spu_taskset_admission_unlock();
 
     fprintf(stderr, "[cellSpurs] CreateTask: taskset 0x%08X has no free task id (all 128 enabled)\n",
             taskset_ea);

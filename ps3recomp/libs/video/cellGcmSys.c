@@ -560,12 +560,15 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
  * guest vm is injected as callbacks. The CellGcmContextData layout here is the
  * one proven in the shipping Simpsons port (begin@0/end@4/current@8/callback@C);
  * getting it wrong makes the game read `current` as the callback OPD and stall
- * in cellGcmFlush. The command buffer is the start of the game's IO region. */
+ * in cellGcmFlush. The first 4 KiB of the IO region are reserved by libgcm. */
 u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress,
                         CellGcmGuestAlloc galloc, CellGcmGuestWrite32 gwrite32)
 {
     if (cmdSize < 0x10000)
         cmdSize = 0x10000;
+
+    if (!ioSize)
+        ioSize = 0x100000;
 
     /* PSL1GHT's gcmInitBody passes ioAddress = 0, expecting gcm to allocate the
      * IO region itself (the official SDK has the app allocate and pass it).
@@ -573,15 +576,22 @@ u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress
      * the guest then wrote its command stream over low memory and every offset
      * resolution failed. Allocate a guest region of ioSize instead. */
     if (ioAddress == 0 && galloc)
-        ioAddress = galloc(ioSize ? ioSize : 0x100000, 0x100000);
+        ioAddress = galloc(ioSize, 0x100000);
 
-    cellGcmInit(cmdSize, ioSize, ioAddress);
+    /* A context must fit its mapped IO region, including its reserved prefix
+     * and final JUMP word. Check in 64 bits before computing guest addresses. */
+    if (!ioAddress || cmdSize > ioSize ||
+        (u64)ioAddress + ioSize > 0x100000000ULL)
+        return 0;
 
-    u32 cmdbuf = ioAddress;                 /* FIFO lives at the IO region start */
+    if (cellGcmInit(cmdSize, ioSize, ioAddress) != CELL_OK)
+        return 0;
+
+    u32 cmdbuf = ioAddress + 0x1000u;
     u32 cdata  = galloc ? galloc(16, 16) : 0;
     if (cdata && gwrite32) {
         gwrite32(cdata + 0x0, cmdbuf);              /* begin   */
-        gwrite32(cdata + 0x4, cmdbuf + cmdSize);    /* end     */
+        gwrite32(cdata + 0x4, ioAddress + cmdSize - 4u); /* end, reserve JUMP */
         gwrite32(cdata + 0x8, cmdbuf);              /* current */
         /* Command-buffer-full callback: a guest OPD {func, toc} routed to
          * hle_gcm_callback -> cellGcm_fifo_recycle. Without a real callback the
@@ -597,7 +607,16 @@ u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress
         if (ctx_out_addr)
             gwrite32(ctx_out_addr, cdata);          /* *context = &ctxdata */
         s_gcm_ctx_out_ea = ctx_out_addr;   /* the title's gCellGcmCurrentContext */
-        s_gcm_context_ea = cdata;                   /* RSX drains commands from here */
+        /* Submit only the reserved prefix. The walker must actually consume
+         * its NOPs before GET reaches 0x1000: forcing GET here would report
+         * progress that never happened. Ben 10 waits for this bootstrap before
+         * its first private-ring flush; with PUT=GET=0 it waited forever.
+         * Commands the guest appends after the prefix remain unsubmitted. */
+        for (u32 off = 0; off < 0x1000u; off += 4u)
+            gwrite32(ioAddress + off, 0);
+        atomic_thread_fence(memory_order_release);
+        vm_write32(GCM_CONTROL_GUEST_ADDR, 0x1000u);
+        s_gcm_context_ea = cdata;                   /* enable the FIFO walker */
     }
     return cdata;
 }
@@ -3793,40 +3812,13 @@ void cellGcmInitDefaultFifoMode(s32 mode)
     s_default_fifo_mode = mode;
 }
 
-/* Set command buffer to defaults (reset put/get pointers) */
+/* Select the context allocated by cellGcmInit, preserving FIFO progress. */
 void cellGcmSetDefaultCommandBuffer(void)
 {
     printf("[cellGcmSys] SetDefaultCommandBuffer\n");
-    s_control.put = 0;
-    s_control.get = 0;
-    s_control.ref = 0;
-
-    /* On hardware this re-points gCellGcmCurrentContext at the default context
-     * cellGcmInit built. Zeroing a host-side struct is not that: a title that
-     * calls it to go back to the big default buffer stays on whatever smaller
-     * segment it had switched to.
-     *
-     * GCM_DEFAULT_CTX_REPOINT=1 does the real thing -- write our context's EA
-     * into the guest variable cellGcmInit's ctx_out pointed at, and rewind that
-     * context. Off by default because a title managing its own segment chain
-     * may hold pointers into the old one; this exists to be measured, not
-     * assumed.
-     *
-     * Measured once now, on Virtua Fighter 5, which is the case this was
-     * written for. VF5's AMGL keeps its own command buffers (it repoints
-     * gCellGcmCurrentContext at a 512 KB segment of its own inside the 4 MB it
-     * maps) and calls this entry to recover when one fills. Getting a host-side
-     * struct zeroed instead leaves it on the exhausted segment, so it allocates
-     * another, fills that, and asks again:
-     *
-     *     [AMGL]:[ERROR] Command Buffer Overflow!   x91, 636 calls to here
-     *
-     * With the repoint: **0 overflows**, and the command packets reaching the
-     * draw engine go from 12,756 to 15,097 over the same five minutes. Still
-     * one title's evidence, so still opt-in -- but it is no longer unmeasured,
-     * and a port whose title manages its own segments should try it. */
-    if (getenv("GCM_DEFAULT_CTX_REPOINT") && s_gcm_ctx_out_ea && s_gcm_context_ea) {
-        vm_write32(s_gcm_context_ea + 0x8, vm_read32(s_gcm_context_ea + 0x0));
+    /* This API changes the active context pointer. Rewinding its write head
+     * would overwrite commands it has queued but not yet submitted. */
+    if (s_gcm_ctx_out_ea && s_gcm_context_ea) {
         vm_write32(s_gcm_ctx_out_ea, s_gcm_context_ea);
         printf("[cellGcmSys] SetDefaultCommandBuffer: repointed "
                "gCellGcmCurrentContext@0x%08X -> 0x%08X\n",

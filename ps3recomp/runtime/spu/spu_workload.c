@@ -386,19 +386,24 @@ static void ts_unlock(void) { InterlockedExchange(&s_ts_lock, 0); }
 
 static void spu_taskset_mark(uint32_t taskset_ea, uint32_t t, int on)
 {
-    if (!taskset_ea || t >= 128 || s_ts_held) return;   /* held: caller set it */
-    ts_lock();
+    if (!taskset_ea || t >= 128) return;
+    if (!s_ts_held) ts_lock();
     uint8_t* r = ts_running(taskset_ea);
     uint8_t m = (uint8_t)(0x80u >> (t & 7));
     if (r) { if (on) r[t / 8] |= m; else r[t / 8] &= (uint8_t)~m; }
-    ts_unlock();
+    if (!s_ts_held) ts_unlock();
 }
 
-/* For cellSpursCreateTask: mark the slot running BEFORE its ready/enabled
- * bits go into the taskset, or a task exiting in between starts it too. */
-void spu_taskset_mark_running(uint32_t taskset_ea, uint32_t t)
+void spu_taskset_admission_lock(void)
 {
-    spu_taskset_mark(taskset_ea, t, 1);
+    ts_lock();
+    s_ts_held = 1;
+}
+
+void spu_taskset_admission_unlock(void)
+{
+    s_ts_held = 0;
+    ts_unlock();
 }
 
 /* CellSpursTaskset2 keeps a 16-byte task_exit_code[128] at +0x1980 that the
@@ -1294,8 +1299,9 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     return 0;
 }
 
-int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
-                                uint32_t args_ea)
+int spu_workload_dispatch_task_async(const uint8_t* image, uint32_t image_size,
+                                     uint32_t args_ea, uint32_t taskset_ea,
+                                     uint32_t taskid)
 {
     if (!image || image_size == 0) return 0;
 
@@ -1335,16 +1341,8 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
     if (!j) return 0;
     j->image = image; j->image_size = image_size; j->args_ea = args_ea;
     j->fn = fn; j->image_id = image_id;
-    /* Capture the taskset+taskid NOW (PPU thread, right after cellSpursCreateTask
-     * set the globals for THIS task). Reading them later in the async thread races
-     * the next CreateTask overwriting the single-slot globals -- with two audio
-     * tasks that made both run task 1's descriptor. */
-    { extern uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
-      j->taskset_ea = g_ydkj_real_taskset_ea; j->taskid = g_ydkj_real_taskid; }
-    /* Mark the task running NOW, not when its thread starts: in that gap another
-     * task's exit saw it ready-but-not-running and started it a second time
-     * (Twisted Metal's level-load inflate tasks each ran twice, concurrently). */
-    spu_taskset_mark(j->taskset_ea, j->taskid, 1);
+    j->taskset_ea = taskset_ea;
+    j->taskid = taskid;
     /* Capture the SPURS task r3 NOW (PPU thread, synchronous) from the game's
      * descriptor at eaContext+0x10 = {0x40-marker handle, workload EAs}; the
      * async SPU thread reading it later would race the PPU stack. word1 is
@@ -1388,6 +1386,9 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
                 fprintf(stderr, "\n");
             } } }
 
+    /* spu_async_run takes the same lock before accessing guest TaskInfo. */
+    const int take_lock = taskset_ea && taskid < 128 && !s_ts_held;
+    if (take_lock) spu_taskset_admission_lock();
 #ifdef _WIN32
     /* 256MB RESERVE (not commit): the Bink SPU decoder's per-macroblock brsl
      * chains are deep host call chains with fat lifted frames -- a 1MB stack
@@ -1395,8 +1396,10 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      * process death) the moment the real decode path first executed. */
     HANDLE th = CreateThread(NULL, 256u << 20, spu_async_thread, j,
                              STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (!th) { free(j); return 0; }
-    CloseHandle(th);   /* detached */
+    const int started = th != NULL;
+    if (started) CloseHandle(th);
+    else fprintf(stderr, "[spu_workload] CreateThread failed error=%lu\n",
+                 (unsigned long)GetLastError());
 #else
     /* Same 256 MB reservation, for the same reason: pthread stacks are
      * mmap'd and committed on touch, so this reserves address space rather
@@ -1414,8 +1417,21 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
      * beats never dispatching at all. */
     if (prc != 0)
         prc = pthread_create(&th, NULL, spu_async_thread, j);
-    if (prc != 0) { free(j); return 0; }
-    pthread_detach(th);
+    const int started = prc == 0;
+    if (started) pthread_detach(th);
+    else fprintf(stderr, "[spu_workload] pthread_create failed error=%d\n", prc);
 #endif
-    return 1;
+    if (started) spu_taskset_mark(taskset_ea, taskid, 1);
+    if (take_lock) spu_taskset_admission_unlock();
+    if (!started) free(j);
+    return started;
+}
+
+int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+                                uint32_t args_ea)
+{
+    extern uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
+    return spu_workload_dispatch_task_async(image, image_size, args_ea,
+                                           g_ydkj_real_taskset_ea,
+                                           g_ydkj_real_taskid);
 }

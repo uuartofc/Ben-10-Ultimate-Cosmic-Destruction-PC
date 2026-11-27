@@ -155,8 +155,8 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
 SPURS_JOB_TLS uint32_t g_spurs_job_spu_num;
 void spurs_job_set_spu_num(uint32_t n) { g_spurs_job_spu_num = n; }
 
-int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
-                      uint32_t job_ea, uint32_t job_desc_size)
+static int run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+                         uint32_t job_ea, uint32_t job_desc_size, int checked)
 {
     if (!entry || !job_ea) return -1;
 
@@ -375,6 +375,14 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      * got width = height = 0). Leave the caller's 32-byte frame inside the
      * stack. */
     ctx.gpr[1]._u32[0] = (stack_top - 32u) & ~15u;
+    /* The checked path materializes SP like the manager's ILA: every word
+     * contains the address. Ben 10's compiler emits AI sp,-400 followed by
+     * XSWD/HEQI to check underflow; zeroing the other lanes makes that guard
+     * see a negative odd word even while the preferred SP is in range. Keep
+     * the legacy path unchanged until other job profiles are verified. */
+    if (checked)
+        for (unsigned lane = 1; lane < 4; ++lane)
+            ctx.gpr[1]._u32[lane] = ctx.gpr[1]._u32[0];
     /* Link register: where the job returns when it is done. The job manager
      * would pass an address inside itself; 0 makes the job re-enter its own
      * entry at LS 0 and run a bogus second lap. */
@@ -450,9 +458,38 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
         fflush(stderr);
     }
 
+    /* The legacy entry point historically accepted any halt. Experimental
+     * queue integrations need a real completion boundary: an assertion or a
+     * STOP before the manager return must never retire the submitted job. */
+    int result = 0;
+    if (checked) {
+        const uint32_t pc = ctx.pc & SPU_LS_MASK;
+        const int returned = ctx.steps > 0 && (pc == 0 || pc == 0x3FF00u);
+        const int normal_status = ctx.status == SPU_STATUS_STOPPED ||
+                                  ctx.status == SPU_STATUS_RUNNING;
+        if (!returned || !normal_status) {
+            fprintf(stderr, "[spurs-job] checked execution FAILED job=0x%08X "
+                            "pc=0x%05X status=0x%X stop=0x%X steps=%u\n",
+                    job_ea, pc, ctx.status, ctx.stop_code, ctx.steps);
+            result = -1;
+        }
+    }
+
     spu_mfc_release(&ctx);
     spu_coh_unregister(&ctx);   /* stack local: out of the reserver set */
     { extern void spu_mfc_release(spu_context*); spu_mfc_release(&ctx); }
     free(ls);
-    return 0;
+    return result;
+}
+
+int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+                      uint32_t job_ea, uint32_t job_desc_size)
+{
+    return run_spurs_job(entry, image_id, job_ea, job_desc_size, 0);
+}
+
+int spu_run_spurs_job_checked(spu_lifted_entry_fn entry, int image_id,
+                             uint32_t job_ea, uint32_t job_desc_size)
+{
+    return run_spurs_job(entry, image_id, job_ea, job_desc_size, 1);
 }

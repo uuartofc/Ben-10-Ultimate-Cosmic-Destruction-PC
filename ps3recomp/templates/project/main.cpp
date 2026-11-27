@@ -366,6 +366,12 @@ int main(int argc, char** argv)
      * until the title registers its vblank and flip handlers during init. */
     g_ps3_guest_caller = harness_guest_caller;
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
+#ifdef _WIN32
+    if (getenv("PS3_SAMPLE")) {
+        extern void ps3_sampler_start(void);
+        ps3_sampler_start();
+    }
+#endif
 
     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n",
            entry, STACK_TOP);
