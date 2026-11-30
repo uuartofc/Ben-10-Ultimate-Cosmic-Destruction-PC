@@ -365,22 +365,20 @@ static inline u128 spu_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b, 
  *   otherwise           -> concat{a,b}[sel & 0x1F] */
 #if defined(__SSE4_1__)
 #include <smmintrin.h>
-/* pshufb version: one of the hottest SPU ops (~11% of GH3's FMOD mixer task
- * as the byte loop). SPU byte P lives at host byte SPU_W(P), i.e. the bytes
- * of each 32-bit word reversed, so swap into SPU order, select, swap back. */
+/* Both the selectors and destination are already stored in host lane order.
+ * The source byte index alone needs to flip its two low bits (SPU_W). */
 static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
-    const __m128i sw = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
     __m128i A, B, C; memcpy(&A, &a, 16); memcpy(&B, &b, 16); memcpy(&C, &c, 16);
-    A = _mm_shuffle_epi8(A, sw); B = _mm_shuffle_epi8(B, sw); C = _mm_shuffle_epi8(C, sw);
-    const __m128i idx = _mm_and_si128(C, _mm_set1_epi8(0x0F));
-    const __m128i fromb = _mm_cmpeq_epi8(_mm_and_si128(C, _mm_set1_epi8(0x10)), _mm_set1_epi8(0x10));
-    __m128i r = _mm_blendv_epi8(_mm_shuffle_epi8(A, idx), _mm_shuffle_epi8(B, idx), fromb);
-    /* Special selectors: 10x -> 0x00, 110 -> 0xFF, 111 -> 0x80. */
-    const __m128i m80 = _mm_cmpeq_epi8(_mm_and_si128(C, _mm_set1_epi8((char)0x80)), _mm_set1_epi8((char)0x80));
-    const __m128i mC0 = _mm_cmpeq_epi8(_mm_and_si128(C, _mm_set1_epi8((char)0xC0)), _mm_set1_epi8((char)0xC0));
-    const __m128i mE0 = _mm_cmpeq_epi8(_mm_and_si128(C, _mm_set1_epi8((char)0xE0)), _mm_set1_epi8((char)0xE0));
-    const __m128i special = _mm_blendv_epi8(mC0, _mm_set1_epi8((char)0x80), mE0);
-    r = _mm_shuffle_epi8(_mm_blendv_epi8(r, special, m80), sw);
+    const __m128i index = _mm_xor_si128(C, _mm_set1_epi8(3));
+    const __m128i from_b = _mm_slli_epi64(C, 3);
+    const __m128i bytes = _mm_blendv_epi8(_mm_shuffle_epi8(A, index),
+                                          _mm_shuffle_epi8(B, index), from_b);
+    /* pshufb already zeros selectors with bit 7 set. A negative selector at
+     * or above 0xC0 gets all ones up to 0xDF, or 0x80 from 0xE0 onward. */
+    const __m128i ge_c0 = _mm_cmpgt_epi8(C, _mm_set1_epi8(-65));
+    const __m128i ge_e0 = _mm_cmpgt_epi8(C, _mm_set1_epi8(-33));
+    const __m128i special = _mm_blendv_epi8(ge_c0, _mm_set1_epi8(-128), ge_e0);
+    const __m128i r = _mm_blendv_epi8(bytes, special, C);
     u128 out; memcpy(&out, &r, 16); return out;
 }
 #elif defined(__ARM_NEON)
@@ -1013,10 +1011,40 @@ static inline uint32_t spu__cfl_lane(uint32_t x, int scale, int is_unsigned) {
 }
 static inline u128 spu_cflts(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i++) r._u32[i] = spu__cfl_lane(a._u32[i], 173 - (i8 & 0xFF), 0); return r; }
 static inline u128 spu_cfltu(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i++) r._u32[i] = spu__cfl_lane(a._u32[i], 173 - (i8 & 0xFF), 1); return r; }
-static inline u128 spu_csflt(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i++) { const int32_t v = a._s32[i];
+static inline u128 spu_csflt_ref(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i++) { const int32_t v = a._s32[i];
     r._u32[i] = v ? spu__sf_pack(v < 0 ? 0x80000000u : 0, v < 0 ? 0u - (uint32_t)v : (uint32_t)v, -(155 - (i8 & 0xFF))) : 0; } return r; }
-static inline u128 spu_cuflt(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i++) { const uint32_t v = a._u32[i];
+static inline u128 spu_cuflt_ref(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i++) { const uint32_t v = a._u32[i];
     r._u32[i] = v ? spu__sf_pack(0, v, -(155 - (i8 & 0xFF))) : 0; } return r; }
+#if defined(__AVX2__) && !defined(SPU_SCALAR_HELPERS)
+static inline u128 spu__x8_int_to_single(u128 a, int i8, int is_unsigned)
+{
+    const __m128i x = spu__x8_ld(a);
+    /* All 32-bit integers fit exactly in a double. Move its exponent and
+     * high mantissa bits directly into the truncated SPU single word. */
+    __m256d exact = _mm256_cvtepi32_pd(x);
+    if (is_unsigned) {
+        const __m256d high = _mm256_cvtepi32_pd(_mm_srli_epi32(x, 31));
+        exact = _mm256_add_pd(exact, _mm256_mul_pd(high, _mm256_set1_pd(4294967296.0)));
+    }
+    const __m256i bits = _mm256_castpd_si256(exact);
+    const __m128i top = spu__x8_narrow(_mm256_srli_epi64(bits, 29));
+    const __m128i exponent = _mm_add_epi32(_mm_and_si128(spu__x8_narrow(_mm256_srli_epi64(bits, 52)),
+                                                         _mm_set1_epi32(0x7ff)),
+                                          _mm_set1_epi32((i8 & 255) - 1051));
+    const __m128i magnitude = _mm_or_si128(_mm_slli_epi32(exponent, 23),
+                                           _mm_and_si128(top, _mm_set1_epi32(0x7fffff)));
+    const __m128i sign = is_unsigned ? _mm_setzero_si128() : _mm_and_si128(x, _mm_set1_epi32(INT32_MIN));
+    const __m128i overflow = _mm_cmpgt_epi32(exponent, _mm_set1_epi32(255));
+    const __m128i normal = _mm_cmpgt_epi32(exponent, _mm_setzero_si128());
+    const __m128i saturated = _mm_blendv_epi8(magnitude, _mm_set1_epi32(INT32_MAX), overflow);
+    return spu__x8_st(_mm_and_si128(_mm_or_si128(saturated, sign), normal));
+}
+static inline u128 spu_csflt(u128 a, int i8) { return spu__x8_int_to_single(a, i8, 0); }
+static inline u128 spu_cuflt(u128 a, int i8) { return spu__x8_int_to_single(a, i8, 1); }
+#else
+static inline u128 spu_csflt(u128 a, int i8) { return spu_csflt_ref(a, i8); }
+static inline u128 spu_cuflt(u128 a, int i8) { return spu_cuflt_ref(a, i8); }
+#endif
 
 /* fi -- Floating Interpolate (SPU ISA v1.2, p. 219; frest/frsqest output
  * format p. 215; single-precision rules section 9.1).

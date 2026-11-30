@@ -18,6 +18,16 @@ int main(void)
     a=spu_splat_u32(8); r=spu_csflt(a,155); CHECK(r._f32[0]==8.0f);
     r=spu_cuflt(a,156); CHECK(r._f32[0]==16.0f);
     r=spu_csflt(a,154); CHECK(r._f32[0]==4.0f);
+    a._u32[0] = 0;
+    a._u32[1] = 0x80000000;
+    a._u32[2] = 0xffffffff;
+    a._u32[3] = 0x7fffffff;
+    for (int scale = 0; scale < 256; ++scale) {
+        const u128 signed_result = spu_csflt(a, scale), signed_ref = spu_csflt_ref(a, scale);
+        const u128 unsigned_result = spu_cuflt(a, scale), unsigned_ref = spu_cuflt_ref(a, scale);
+        CHECK(!memcmp(&signed_result, &signed_ref, sizeof signed_result));
+        CHECK(!memcmp(&unsigned_result, &unsigned_ref, sizeof unsigned_result));
+    }
     a._u32[0]=0x12345678; a._u32[1]=0x80000000;
     a._u32[2]=0xffffffff; a._u32[3]=7;
     r=spu_xswd(a);
