@@ -52,7 +52,7 @@ function Install-File([string]$Source, [string]$Destination) {
     $Destination = Local-Path $Destination
     $staging = Local-Path "$Destination.instalando"
     Copy-Item -LiteralPath $Source -Destination $staging -Force
-    if ([IO.File]::Exists($Destination)) { [IO.File]::Replace($staging, $Destination, $null) }
+    if ([IO.File]::Exists($Destination)) { [IO.File]::Replace($staging, $Destination, [NullString]::Value) }
     else { [IO.File]::Move($staging, $Destination) }
 }
 
@@ -104,12 +104,13 @@ try {
 
     $launcherBuild = Join-Path $runtime 'Ben 10 UA.launcher-build.exe'
     $compileArgs = @('/nologo', '/optimize+', '/target:winexe', '/platform:x64',
-        '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', "/out:$launcherBuild", $source)
+        '/codepage:65001', '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll',
+        "/out:$launcherBuild", $source)
     & $csc @compileArgs
     if ($LASTEXITCODE -ne 0) { throw "Falha ao compilar o lançador ($LASTEXITCODE)." }
 
     Install-File $RuntimePath (Join-Path $runtime 'Ben10Candidate.exe')
-    if ([IO.File]::Exists($launcher)) { [IO.File]::Replace($launcherBuild, $launcher, $null) }
+    if ([IO.File]::Exists($launcher)) { [IO.File]::Replace($launcherBuild, $launcher, [NullString]::Value) }
     else { [IO.File]::Move($launcherBuild, $launcher) }
     $check = Start-Process -FilePath $launcher -ArgumentList '--check' -WindowStyle Hidden -PassThru -Wait
     if ($check.ExitCode -ne 0) { throw "A verificação do lançador falhou ($($check.ExitCode))." }
