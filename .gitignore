@@ -8,6 +8,18 @@ build_*/
 *.rar
 .vs/
 
+# Ferramentas portáteis, projetos de análise e diagnósticos locais
+/Ben10_Workspace/
+/Ben 10 UA/
+/Jogar/sessoes/
+/Jogar/firmware/
+/Jogar/dados/
+/Jogar/dados-cheats/
+/Jogar/graficos.ini
+/Jogar/Ben 10 - Cheats.lnk
+/Backups/
+/Ben10_Port/rust/target/
+
 # Arquivos originais do jogo
 EBOOT.elf
 EBOOT.BIN

@@ -78,16 +78,14 @@ typedef struct {
  * The source and the decoded image are described separately because they are
  * not always the same shape: a packed 16-bit texel is two bytes in guest
  * memory and four on the host, so `row_bytes` sizes the read and
- * `dst_row_bytes` the write. They are equal for every format that keeps its
- * bits. */
+ * `dst_row_bytes` the write. The decoded rows omit any source padding. */
 void rsx_texture_layout(u32 rsx_fmt, u32 w, u32 h, rsx_tex_layout* out);
 
 /* As rsx_texture_layout(), with SET_TEXTURE_CONTROL3's row pitch.
  *
  * A LINEAR texture whose pitch register is set stores its rows that many bytes
- * apart rather than w * bytes_per_texel; swizzled and compressed images have no
- * pitch and ignore it, as the live draw engine does. A pitch narrower than one
- * texel row is ignored too: it cannot describe the image, and honouring it
+ * apart, including rows of compressed blocks. Swizzled images ignore the
+ * pitch register. A pitch narrower than a full row is ignored: honouring it
  * would make face_bytes too small to cover the bytes the decode then reads. */
 void rsx_texture_layout_pitched(u32 rsx_fmt, u32 w, u32 h, u32 pitch,
                                 rsx_tex_layout* out);
@@ -120,15 +118,14 @@ typedef struct {
  * A swizzled texture's levels are each Morton-ordered within themselves, which
  * falls out of classifying every level separately: halving a power of two
  * stays a power of two, so a swizzled level 0 has swizzled levels below it.
- * `pitch` is SET_TEXTURE_CONTROL3's row pitch and applies to level 0 only --
- * the levels below it are packed at their own width. */
+ * A valid linear SET_TEXTURE_CONTROL3 pitch is shared by every level. */
 u32 rsx_texture_mip_chain(u32 rsx_fmt, u32 w, u32 h, u32 levels, u32 pitch,
                           rsx_tex_level* out);
 
 /* Stride from one cube face to the next.
  *
  * The face stride is NOT one level-0 image: RSX stores each face as its own
- * complete mip pyramid, aligned to 128 bytes. Assuming mip-0-sized strides
+ * complete mip pyramid, aligned to 128 bytes when swizzled. Assuming mip-0-sized strides
  * makes face 1 land inside face 0's mip chain, which is what the D3D12
  * backend's dumps showed before it was fixed -- every face after the first a
  * progressively smaller copy of the first. */

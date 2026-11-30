@@ -474,6 +474,18 @@ static inline u128 spu_rotqbyi_ref(u128 a, int sh) { u128 r; sh&=0x0F; for(int i
 static inline u128 spu_rotqbyi(u128 a, int sh) {
     return spu__perm(a, vandq_u8(vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)sh)), vdupq_n_u8(15)));
 }
+#elif defined(__SSSE3__) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+#include <tmmintrin.h>
+static inline u128 spu_rotqbyi(u128 a, int sh) {
+    /* Convert the host lanes to SPU byte numbers, rotate, then map the indices back. */
+    const __m128i logical = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const __m128i index = _mm_xor_si128(_mm_add_epi8(logical, _mm_set1_epi8((char)(sh & 15))), _mm_set1_epi8(3));
+    __m128i bytes;
+    memcpy(&bytes, &a, sizeof(bytes));
+    bytes = _mm_shuffle_epi8(bytes, index);
+    memcpy(&a, &bytes, sizeof(a));
+    return a;
+}
 #else
 static inline u128 spu_rotqbyi(u128 a, int sh) { return spu_rotqbyi_ref(a, sh); }
 #endif
@@ -572,9 +584,9 @@ static inline uint32_t spu__fma_lane(uint32_t x, uint32_t y, uint32_t z, uint32_
  * by masking the 29 low significand bits, which is truncation toward zero of the magnitude.
  *  - a product of two 24-bit significands is exact in double;
  *  - a sum is exact in double when the exponents differ by at most 29;
- *  - x*y + z through a double fma is rounded once at 53 bits; that rounding can only change the
- *    24-bit truncation when the double lands exactly on a 24-bit boundary (its 29 low bits all
- *    zero), so such lanes take the exact path.
+ *  - adding z to the exact product rounds once at 53 bits. That rounding can change the 24-bit
+ *    truncation only when the sum lands on a 24-bit boundary (its 29 low bits are zero), so such
+ *    lanes take the exact path.
  * Anything else -- zero, extended, or a result outside the normal range -- returns 0 here,
  * meaning "use the exact path". */
 static inline int spu__sf_plain(uint32_t x) { const uint32_t e = (x >> 23) & 0xFFu; return e - 1u < 254u; }
@@ -599,8 +611,8 @@ static inline uint32_t spu__fm_fast(uint32_t x, uint32_t y) {
 }
 static inline uint32_t spu__fma_fast(uint32_t x, uint32_t y, uint32_t z, uint32_t negp, uint32_t negc) {
     if (!spu__sf_plain(x) || !spu__sf_plain(y) || !spu__sf_plain(z)) return 0;
-    const double p = (double)spu__sf_f(x ^ negp) * (double)spu__sf_f(y);      /* exact */
-    return spu__sf_from_d(fma(1.0, p, (double)spu__sf_f(z ^ negc)), 1);
+    const double product = (double)spu__sf_f(x ^ negp) * (double)spu__sf_f(y);
+    return spu__sf_from_d(product + (double)spu__sf_f(z ^ negc), 1);
 }
 static inline uint32_t spu__fa_any(uint32_t x, uint32_t y) { const uint32_t f = spu__fa_fast(x, y); return f ? f : spu__fa_lane(x, y); }
 static inline uint32_t spu__fm_any(uint32_t x, uint32_t y) { const uint32_t f = spu__fm_fast(x, y); return f ? f : spu__fm_lane(x, y); }
@@ -1188,7 +1200,7 @@ static inline u128 spu_rotqby(u128 a, u128 b) {
     return spu__perm(a, vandq_u8(vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)b._u32[0])), vdupq_n_u8(15)));
 }
 #else
-static inline u128 spu_rotqby(u128 a, u128 b) { return spu_rotqby_ref(a, b); }
+static inline u128 spu_rotqby(u128 a, u128 b) { return spu_rotqbyi(a, (int)(b._u32[0] & 15)); }
 #endif
 static inline u128 spu_shlqbybi_ref(u128 a, u128 b){ int sh=(b._u32[0]>>3)&0x1F; u128 r=spu_zero(); if(sh>=16) return r; for(int i=0;i<16;i++){ int s=i+sh; if(s<16) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
 #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
@@ -1204,7 +1216,7 @@ static inline u128 spu_rotqbybi(u128 a, u128 b) {
     return spu__perm(a, vandq_u8(vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)(b._u32[0] >> 3))), vdupq_n_u8(15)));
 }
 #else
-static inline u128 spu_rotqbybi(u128 a, u128 b) { return spu_rotqbybi_ref(a, b); }
+static inline u128 spu_rotqbybi(u128 a, u128 b) { return spu_rotqbyi(a, (int)((b._u32[0] >> 3) & 15)); }
 #endif
 
 /* ---- Phase 2: rotmahi ---- */

@@ -80,6 +80,11 @@ int main(void) {
     spu_interp_run_until(&dc, 0, 4);
     assert(dc.pc == 4 && dc.gpr[2]._u32[0] == 5 && dc.gpr[3]._u32[0] == 0);
 
+    /* DMA or a guest store can replace code at a previously decoded address. */
+    ctx.ls[2] = 0x04;                    /* il $2,9 */
+    spu_interp_run(&ctx, 0);
+    assert(ctx.gpr[2]._u32[0] == 9 && ctx.gpr[4]._u32[0] == 116);
+
     printf("spu_interp_selftest: PASS\n");
     return 0;
 }

@@ -392,6 +392,25 @@ static void test_control3_pitch(void)
     CHECK_EQ(dst[4], 0x22); CHECK_EQ(dst[7], 0x11);
 }
 
+static void test_mip_chain_pitch(void)
+{
+    rsx_tex_level levels[RSX_MAX_TEXTURE_LEVELS];
+    u32 format = FMT_A8R8G8B8 | FMT_LN;
+    CHECK_EQ(rsx_texture_mip_chain(format, 16, 8, 3, 128, levels), 3);
+    CHECK_EQ(levels[1].offset, 1024);
+    CHECK_EQ(levels[1].tl.row_bytes, 128);
+    CHECK_EQ(levels[1].tl.dst_row_bytes, 32);
+    CHECK_EQ(levels[2].offset, 1536);
+    CHECK_EQ(rsx_texture_cube_face_stride(format, 16, 8, 3, 80), 1120);
+
+    format = FMT_A8R8G8B8;
+    CHECK_EQ(rsx_texture_mip_chain(format, 16, 8, 3, 128, levels), 3);
+    CHECK_EQ(levels[1].offset, 512);
+    CHECK_EQ(levels[1].tl.row_bytes, 32);
+    CHECK_EQ(levels[2].offset, 640);
+    CHECK_EQ(rsx_texture_cube_face_stride(format, 16, 8, 3, 128), 768);
+}
+
 static void test_swizzle_offset(void)
 {
     /* 4x4 Morton order: x and y bits interleave, x first. */
@@ -561,6 +580,26 @@ static void test_decode_compressed_is_verbatim(void)
         for (u32 b = 0; b < 16; b++)
             CHECK_EQ(dst[y * 24 + b], src[y * 16 + b]);
     CHECK_EQ(dst[16], 0xA5);          /* padding untouched */
+}
+
+static void test_decode_compressed_mip_pitch(void)
+{
+    rsx_tex_level levels[RSX_MAX_TEXTURE_LEVELS];
+    CHECK_EQ(rsx_texture_mip_chain(FMT_DXT1 | FMT_LN, 16, 16, 3, 40, levels), 3);
+    CHECK_EQ(levels[1].offset, 160);
+    CHECK_EQ(levels[1].tl.row_bytes, 40);
+    CHECK_EQ(levels[1].tl.dst_row_bytes, 16);
+    CHECK_EQ(levels[2].offset, 240);
+
+    u8 src[80] = {0};
+    memset(src, 0x23, 16);
+    memset(src + 40, 0x47, 16);
+    u8 dst[32] = {0};
+    rsx_texture_decode(dst, 16, src, 8, 8, &levels[1].tl, 0);
+    for (u32 i = 0; i < 16; i++) {
+        CHECK_EQ(dst[i], 0x23);
+        CHECK_EQ(dst[i + 16], 0x47);
+    }
 }
 
 /* Nothing should be written through a null or zero-sized request. */
@@ -777,12 +816,14 @@ int main(void)
     test_float_formats();
     test_hilo();
     test_control3_pitch();
+    test_mip_chain_pitch();
     test_swizzle_offset();
     test_log2_ceil();
     test_decode_argb_linear();
     test_decode_swizzled();
     test_decode_g8b8_swizzled();
     test_decode_compressed_is_verbatim();
+    test_decode_compressed_mip_pitch();
     test_decode_rejects_nonsense();
     test_remap_identity();
     test_remap_identity_packs_to_d3d_default();

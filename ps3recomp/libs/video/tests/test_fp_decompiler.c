@@ -110,7 +110,11 @@ int main(void)
         char spec[64];
         snprintf(spec, sizeof spec, "%llx:1:r1.xyyy", (unsigned long long)
                  rsx_fp_structural_hash(prog, sizeof prog, 1469598103934665603ull));
+#ifdef _WIN32
+        _putenv_s("RSX_FP_DEBUG", spec);
+#else
         setenv("RSX_FP_DEBUG", spec, 1);
+#endif
         rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
         check("fp_debug_capture", hlsl,
               "r[1].xy = _v.xy; }\n"
@@ -122,7 +126,11 @@ int main(void)
         memcpy(other, prog + 16, sizeof other);
         rsx_fp_decompile(other, sizeof(other), CTRL_32BIT, hlsl, sizeof(hlsl));
         check_absent("fp_debug_other_program", hlsl, "_rsx_dbg");
+#ifdef _WIN32
+        _putenv_s("RSX_FP_DEBUG", "");
+#else
         unsetenv("RSX_FP_DEBUG");
+#endif
     }
 
     /* Test 1: MOV r0, COL0  (write all, END). */
@@ -176,6 +184,20 @@ int main(void)
                                      hlsl, sizeof(hlsl), &nk);
         check_true("mad_buffered_count", nk == 1);
         check("mad_buffered", hlsl, "fp_constants[0]");
+
+        const u64 code_hash = rsx_fp_structural_hash(prog, sizeof(prog), 1);
+        u32 first[1][4], next[1][4];
+        check_true("mad_copy_count", rsx_fp_copy_constants(prog, sizeof(prog), first, 1) == 1);
+        put_float(prog + 16, 0.75f);
+        check_true("mad_buffered_key_stable",
+                   code_hash && code_hash == rsx_fp_structural_hash(prog, sizeof(prog), 1));
+        check_true("mad_copy_changes_value",
+                   rsx_fp_copy_constants(prog, sizeof(prog), next, 1) == 1 &&
+                   first[0][0] == 0x3F000000u && next[0][0] == 0x3F400000u &&
+                   memcmp(first[0] + 1, next[0] + 1, 3 * sizeof(u32)) == 0);
+        check_true("mad_copy_rejects_short_buffers",
+                   rsx_fp_copy_constants(prog, sizeof(prog), next, 0) == -1 &&
+                   rsx_fp_copy_constants(prog, sizeof(prog) - 1, next, 1) == -1);
     }
 
     /* Test 4: TEX r0, TC0 from texture unit 3. */
@@ -360,6 +382,63 @@ int main(void)
         check("vol_none", hlsl, "rsx_tex[0].Sample(rsx_samp[0], ((input.tc0).xyzw).xy)");
     }
 
+    /* Explicit derivatives feed both gradient operands of the TXD fetch. */
+    {
+        u8 prog[48];
+        put_word(prog + 0, OPC(0x15) | OUTMASK_ALL | OUTREG(1) | INSRC(4)); /* DDX r1, TC0 */
+        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 8, 0);
+        put_word(prog + 12, 0);
+        put_word(prog + 16, OPC(0x16) | OUTMASK_ALL | OUTREG(2) | INSRC(4)); /* DDY r2, TC0 */
+        put_word(prog + 20, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 24, 0);
+        put_word(prog + 28, 0);
+        put_word(prog + 32, OPC(0x19) | OUTMASK_ALL | INSRC(4) | TEXU(3) | END);
+        put_word(prog + 36, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 40, T_TEMP | REG(1) | SWZ_IDENT);
+        put_word(prog + 44, T_TEMP | REG(2) | SWZ_IDENT);
+        check_true("derivative_program_decode", rsx_fp_decompile(prog, sizeof prog,
+                   CTRL_32BIT, hlsl, sizeof hlsl) == 3);
+        check("ddx", hlsl, "ddx((input.tc0).xyzw)");
+        check("ddy", hlsl, "ddy((input.tc0).xyzw)");
+        check("txd_2d", hlsl, "rsx_tex[3].SampleGrad(rsx_samp[3], ((input.tc0).xyzw).xy, "
+                              "((r[1]).xyzw).xy, ((r[2]).xyzw).xy)");
+        check_absent("derivative_ops_handled", hlsl, "unhandled FP opcode");
+
+        const u32 dims[16][2] = { [3] = {128, 64} };
+        check_true("txd_unnormalized_capacity", rsx_fp_apply_unnorm_scale(hlsl,
+                   (u32)strlen(hlsl) + 1, 1u << 3, dims, 0) == -1);
+        check("txd_keeps_fetch_on_overflow", hlsl, "rsx_tex[3].SampleGrad(");
+        check_true("txd_unnormalized", rsx_fp_apply_unnorm_scale(hlsl, sizeof hlsl,
+                   1u << 3, dims, 0) == 1);
+        check("txd_unnormalized_gradients", hlsl,
+              "((input.tc0).xyzw).xy * float2(0.0078125, 0.015625), "
+              "((r[1]).xyzw).xy * float2(0.0078125, 0.015625), "
+              "((r[2]).xyzw).xy * float2(0.0078125, 0.015625)");
+
+        check_true("txd_cube_decode", rsx_fp_decompile_ex(prog, sizeof prog, CTRL_32BIT,
+                   1u << 3, hlsl, sizeof hlsl) == 3);
+        check("txd_cube_decl", hlsl, "TextureCube rsx_tex3 : register(t3);");
+        check("txd_cube", hlsl, "rsx_tex3.SampleGrad(rsx_samp[3], ((input.tc0).xyzw).xyz, "
+                                "((r[1]).xyzw).xyz, ((r[2]).xyzw).xyz)");
+        check_true("txd_cube_unnormalized_skipped", rsx_fp_apply_unnorm_scale(hlsl,
+                   sizeof hlsl, 1u << 3, dims, 1u << 3) == 0);
+
+        const u8 gamma[16] = { [3] = 7u };
+        check_true("txd_gamma_decode", rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(
+                   prog, sizeof prog, CTRL_32BIT, 0, 0, NULL, gamma, NULL, hlsl, sizeof hlsl, NULL) == 3);
+        check("txd_gamma", hlsl, "_rsx_gamma_input(rsx_tex[3].SampleGrad(");
+        put_word(prog + 32, OPC(0x19) | OUTMASK_ALL | INSRC(4) | TEXU(3) | (1u << 21) | END);
+        check_true("txd_bx2_decode", rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(
+                   prog, sizeof prog, CTRL_32BIT, 0, 1u << 3, NULL, gamma, NULL,
+                   hlsl, sizeof hlsl, NULL) == 3);
+        check("txd_volume_decl", hlsl, "Texture3D   rsx_tex3 : register(t3);");
+        check("txd_bx2_expanded", hlsl, "_rsx_expand_input(rsx_tex3.SampleGrad(");
+        check_absent("txd_bx2_bypasses_gamma", hlsl, "_rsx_gamma_input(");
+        check_true("txd_volume_unnormalized_skipped", rsx_fp_apply_unnorm_scale(hlsl,
+                   sizeof hlsl, 1u << 3, dims, 0) == 0);
+    }
+
     /* A 4096-byte program fits the D3D12 caller's input bound, but its
      * predicated, CC-writing instructions expand beyond 32 KiB of HLSL.
      * Assemble it here instead of depending on a captured game shader. */
@@ -418,15 +497,48 @@ int main(void)
         put_word(prog + 20, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
         put_word(prog + 24, 0);
         put_word(prog + 28, 0);
-        rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT | 0xEu, hlsl, sizeof(hlsl));
+        rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT | RSX_FP_CTRL_DEPTH_EXPORT, hlsl, sizeof(hlsl));
         check("depth_export_semantic", hlsl, "    float depth : SV_Depth;\n");
         check("depth_export_entry",    hlsl, "PSOutput main(PSInput input) {");
         check("depth_export_colour",   hlsl, "_out.t0 = (_o0 == _o0) ? _o0 : (float4)0;");
         check("depth_export_value",    hlsl, "    float _d = r[1].z;\n"
                                              "    _out.depth = (_d == _d) ? saturate(_d) : 0.0;\n");
+        rsx_fp_decompile_buffered_ex(prog, sizeof(prog), RSX_FP_CTRL_DEPTH_EXPORT, 0,
+                                      hlsl, sizeof(hlsl), NULL);
+        check("depth_export_buffered_semantic", hlsl, "    float depth : SV_Depth;\n");
+        check("depth_export_buffered_half_colour", hlsl, "float4 _o0 = h[0];");
+        check("depth_export_buffered_full_depth", hlsl, "    float _d = r[1].z;\n");
         rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
         check_absent("no_depth_export_semantic", hlsl, "SV_Depth");
         check("no_depth_export_entry", hlsl, "float4 main(PSInput input) : SV_TARGET {");
+    }
+
+    /* The draw cache needs gamma only for translatable ordinary texture reads. */
+    {
+        u8 prog[48] = {0};
+        const u32 tex = OPC(0x17) | OUTMASK_ALL | INSRC(4);
+        put_word(prog, tex | TEXU(15));
+        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 16, tex | TEXU(2) | (1u << 21));
+        put_word(prog + 20, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 32, tex | TEXU(5) | END);
+        put_word(prog + 36, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        u32 gamma_units;
+        const u32 units = rsx_fp_texture_reads(prog, sizeof(prog), &gamma_units);
+        check_true("gamma_scan_sampled", units == ((1u << 15) | (1u << 5) | (1u << 2)));
+        check_true("gamma_scan_skips_bx2", gamma_units == ((1u << 15) | (1u << 5)));
+        u8 masks[16] = {0};
+        masks[15] = 7;
+        masks[2] = 7;
+        check_true("gamma_literal_decompile", rsx_fp_decompile_color_ex(prog, sizeof(prog),
+            CTRL_32BIT, 0, masks, hlsl, sizeof(hlsl)) == 3);
+        check("gamma_applies_to_unit_15", hlsl, "_rsx_gamma_input(rsx_tex[15].Sample(");
+        check_absent("gamma_bypasses_expanded_unit_2", hlsl, "_rsx_gamma_input(rsx_tex[2].Sample(");
+        put_word(prog + 32, OPC(0x33) | OUTMASK_ALL | INSRC(4) | TEXU(15) | END);
+        rsx_fp_texture_reads(prog, sizeof(prog), &gamma_units);
+        check_true("gamma_scan_skips_contested_bem_unit", gamma_units == 0u);
+        rsx_fp_texture_reads(prog, 16, &gamma_units);
+        check_true("gamma_scan_rejects_partial_program", gamma_units == 0u);
     }
 
     /* Sign expansion: a TEX on a unit whose SET_TEXTURE_ADDRESS asks for the

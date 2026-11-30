@@ -10,6 +10,9 @@
 #include "spu_helpers.h"
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef PS3RECOMP_SPU_INTERP_HAS_AVX2
+#include <windows.h>
+#endif
 
 /* Channel ABI (runtime/spu/spu_channels.c); the lifter emits these same protos
  * into each generated spu_recomp.h — declared here to stay header-independent. */
@@ -22,8 +25,10 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel);
 /* Work descriptor for the next SYS_SPU_THREAD_STOP_RECEIVE_EVENT service, set
  * by the event-port send that wakes a sim SPU. Single-slot: dispatch is
  * synchronous -- the sending PPU thread runs the SPU inline. */
+#ifndef PS3RECOMP_SPU_INTERP_AVX2_STEP
 uint32_t g_spu_pending_evt[3];
 int      g_spu_pending_evt_valid;
+#endif
 
 /* ---- decode: 32-bit insn -> fields (mirrors spu_disasm.spu_decode order) ---- */
 typedef struct {
@@ -95,6 +100,45 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
     d->op = SPU_word;
 }
 
+enum { SPU_DECODE_CACHE_SIZE = 4096 };
+typedef struct spu_decode_entry {
+    uint32_t insn, pc_tag;
+    spu_ins decoded;
+} spu_decode_entry;
+
+#ifndef PS3RECOMP_SPU_INTERP_AVX2_STEP
+static spu_decode_entry* spu_decode_thread_cache(void)
+{
+    static _Thread_local spu_decode_entry cache[SPU_DECODE_CACHE_SIZE];
+    static _Thread_local int enabled = -1;
+    if (enabled < 0) {
+        const char* setting = getenv("SPU_DECODE_CACHE");
+        enabled = setting && *setting == '1';
+    }
+    return enabled ? cache : NULL;
+}
+#endif
+
+static inline const spu_ins* spu_decode_cached(spu_decode_entry* cache, uint32_t insn,
+                                              uint32_t pc, spu_ins* scratch)
+{
+    if (!cache) {
+        spu_decode1(insn, pc, scratch);
+        return scratch;
+    }
+
+    spu_decode_entry* entry = &cache[(pc >> 2) & (SPU_DECODE_CACHE_SIZE - 1)];
+    /* DMA and stores can change instructions in local store. The fetched
+     * word must still match, and PC is part of relative branch decoding. */
+    const uint32_t pc_tag = pc | 1u;
+    if (entry->pc_tag != pc_tag || entry->insn != insn) {
+        spu_decode1(insn, pc, &entry->decoded);
+        entry->pc_tag = pc_tag;
+        entry->insn = insn;
+    }
+    return &entry->decoded;
+}
+
 /* spu_lifted_lookup() is defined by spu_fn_registry.c (the single owner of the
  * lifted-function table + eviction). Declared in spu_interp.h. */
 
@@ -107,12 +151,18 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
 #define I   (d.imm)
 #define PREF(r) ((r)._u32[0])
 
-static int spu_step(spu_context* ctx) {
+#ifdef PS3RECOMP_SPU_INTERP_AVX2_STEP
+static inline __attribute__((always_inline)) int spu_step(spu_context* ctx, spu_decode_entry* cache)
+#else
+static int spu_step(spu_context* ctx, spu_decode_entry* cache)
+#endif
+{
     uint32_t pc = ctx->pc, m = pc & SPU_LS_MASK;
     const uint8_t* p = ctx->ls;
     uint32_t insn = ((uint32_t)p[m] << 24) | ((uint32_t)p[m+1] << 16)
                   | ((uint32_t)p[m+2] << 8) | p[m+3];
-    spu_ins d; spu_decode1(insn, pc, &d);
+    spu_ins scratch;
+    const spu_ins d = *spu_decode_cached(cache, insn, pc, &scratch);
     uint32_t next = (pc + 4) & 0x3FFFC;
 
     switch (d.op) {
@@ -364,14 +414,46 @@ static int spu_step(spu_context* ctx) {
     return 0;
 }
 
-uint32_t g_spu_interp_last_pc = 0;
-uint64_t g_spu_interp_steps   = 0;
+#ifdef PS3RECOMP_SPU_INTERP_AVX2_STEP
+unsigned spu_audio_quantum_avx2(spu_context* ctx, spu_decode_entry* cache, unsigned limit,
+                               uint32_t* stopped_pc, int* stopped);
+
+unsigned spu_audio_quantum_avx2(spu_context* ctx, spu_decode_entry* cache, unsigned limit,
+                               uint32_t* stopped_pc, int* stopped)
+{
+    unsigned processed = 0;
+    *stopped = 0;
+    while (processed < limit && ctx->pc != 0xA70u) {
+        const uint32_t pc = ctx->pc;
+        ++processed;
+        if (spu_step(ctx, cache)) {
+            *stopped_pc = pc;
+            *stopped = 1;
+            break;
+        }
+    }
+    return processed;
+}
+#else
+_Thread_local uint32_t g_spu_interp_last_pc;
+_Thread_local uint64_t g_spu_interp_steps;
+
+/* The caller reads these counters on the same host thread after the run. */
+static uint32_t finish_interp(uint32_t result, uint64_t steps, uint32_t pc)
+{
+    g_spu_interp_steps = steps;
+    g_spu_interp_last_pc = pc;
+    return result;
+}
 
 /* Call-trace ring buffer for diagnosing SPU asserts (env SPU_CALLTRACE). */
 #define SPU_TRACE_N 32
-static struct { uint32_t from, to; } s_trace[SPU_TRACE_N];
-static unsigned s_trace_i = 0;
+static _Thread_local struct { uint32_t from, to; } s_trace[SPU_TRACE_N];
+static _Thread_local unsigned s_trace_i;
+static _Thread_local int s_trace_enabled = -1;
 void spu_trace_call(uint32_t from, uint32_t to) {
+    if (s_trace_enabled < 0) s_trace_enabled = getenv("SPU_CALLTRACE") != NULL;
+    if (!s_trace_enabled) return;
     s_trace[s_trace_i % SPU_TRACE_N].from = from;
     s_trace[s_trace_i % SPU_TRACE_N].to   = to;
     s_trace_i++;
@@ -393,6 +475,7 @@ uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa) {
 uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
     ctx->pc = start_lsa & 0x3FFFC;
     ctx->status = SPU_STATUS_RUNNING;
+    spu_decode_entry* cache = spu_decode_thread_cache();
     uint64_t steps = 0;
     /* YDKJ_SPU_TRACE=N: log the last N PCs into a ring buffer and dump them when the
      * interp halts -- shows the path to a branch-to-0 (the cri task/policy wall). */
@@ -406,16 +489,38 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
     static int _g1=-1; if(_g1<0){const char*e=getenv("YDKJ_CRI_GATE1TRACE");_g1=e?atoi(e):0;}
     static int _g1in=0;
     uint32_t ring[64]; int rc=0, rn=0;
+#ifdef PS3RECOMP_SPU_INTERP_HAS_AVX2
+    extern unsigned spu_audio_quantum_avx2(spu_context*, spu_decode_entry*, unsigned, uint32_t*, int*);
+    const int use_audio_quantum = ctx->audio_dma_put && ctx->image_id < 0 && _tr <= 0 && _g1 <= 0 &&
+        !getenv("SPU_INTERP_STATS") && IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE);
+#endif
     for (;;) {
+        if ((steps & 255u) == 0 && ctx->interp_stop_requested &&
+            __atomic_load_n(ctx->interp_stop_requested, __ATOMIC_ACQUIRE)) {
+            ctx->status = SPU_STATUS_STOPPED;
+            return finish_interp(ctx->stop_code, steps, ctx->pc);
+        }
+        uint32_t step_pc;
+        int stopped;
+#ifdef PS3RECOMP_SPU_INTERP_HAS_AVX2
+        if (use_audio_quantum && ctx->pc != 0xA70u) {
+            /* Keep the same cancellation interval and service the original
+             * event and halt paths outside the vectorized instruction loop. */
+            steps += spu_audio_quantum_avx2(ctx, cache, 256u - (unsigned)(steps & 255u), &step_pc, &stopped);
+            if (!stopped) continue;
+            goto stopped_instruction;
+        }
+#endif
         /* Match the lifted path: only synthetic HLE tasks may bypass the
          * resident policy. Real tasksets also store 0xA70 in their API table.
          * Preserve the legacy CRI return convention while invoking the HLE. */
         if (ctx->pc == 0xA70u) {
             uint32_t sc = ((uint32_t)ctx->ls[0x27C4]<<24)|((uint32_t)ctx->ls[0x27C5]<<16)
                         | ((uint32_t)ctx->ls[0x27C6]<<8) | ctx->ls[0x27C7];
-            if (ctx->image_id == 22 || (ctx->policy_mode && sc == 0xA70u)) {
+            if (ctx->hle_spurs_task || ctx->image_id == 22 || (ctx->policy_mode && sc == 0xA70u)) {
                 extern void spu_spurs_taskset_syscall(spu_context*);
-                int _save = ctx->image_id; ctx->image_id = 22;
+                int _save = ctx->image_id;
+                if (!ctx->hle_spurs_task) ctx->image_id = 22;
                 spu_spurs_taskset_syscall(ctx);
                 ctx->image_id = _save;
                 ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;   /* resume at link r0 */
@@ -427,8 +532,8 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
          * un-lifted image (e.g. a title's raw SPU jobs) must never rejoin
          * another image's functions that happen to share an LS address. */
         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
-        if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) || spu_lifted_lookup(ctx, ctx->pc))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc; }  /* rejoin fast path */
-        g_spu_interp_last_pc = ctx->pc;
+        if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) || spu_lifted_lookup(ctx, ctx->pc)))
+            return finish_interp(ctx->pc, steps, ctx->pc);
         if (_g1>0) {
             int inr = (ctx->pc >= 0x26E80u && ctx->pc < 0x26F14u);
             if (inr) { _g1in = 1; }
@@ -499,9 +604,19 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
             fprintf(stderr,"[spu-trace] LS ctx: RUN=%08X READY=%08X PEND=%08X ENA=%08X SIG=%08X WAIT=%08X | 2790=%08X 2794=%08X 27D8=%08X 2FB0=%08X\n",
                 LB(0x2700),LB(0x2710),LB(0x2720),LB(0x2730),LB(0x2740),LB(0x2750),LB(0x2790),LB(0x2794),LB(0x27D8),LB(0x2FB0));
             #undef LB
-            fflush(stderr); _tr--; g_spu_interp_steps=steps; return 0x2000u;
+            fflush(stderr); _tr--; return finish_interp(0x2000u, steps, ctx->pc);
         }
-        if (spu_step(ctx)) {
+        step_pc = ctx->pc;
+        stopped = spu_step(ctx, cache);
+#ifdef PS3RECOMP_SPU_INTERP_HAS_AVX2
+stopped_instruction:
+#endif
+        if (stopped) {
+            if (ctx->stop_code == 0x110 && ctx->receive_event) {
+                if (!ctx->receive_event(ctx)) return finish_interp(ctx->stop_code, steps, step_pc);
+                ctx->status = SPU_STATUS_RUNNING;
+                continue;
+            }
             /* stop 0x110 = SYS_SPU_THREAD_STOP_RECEIVE_EVENT. The worker writes
              * the SPU queue number to its out-mailbox, stops, and lv2 replies
              * with {CELL_OK, data1, data2, data3} in the in-mailbox -- which is
@@ -521,12 +636,11 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
                 ctx->status = SPU_STATUS_RUNNING;
                 continue;
             }
-            g_spu_interp_steps = steps;
             if (_tr>0) { fprintf(stderr,"[spu-trace] halt stop=0x%X pc=0x%05X after %llu steps; last %d PCs:",
                     ctx->stop_code, ctx->pc, (unsigned long long)steps, rn);
                 for(int k=rn;k>0;k--) fprintf(stderr," %05X", ring[(rc-k)&63]);
                 fprintf(stderr,"\n"); fflush(stderr); _tr--; }
-            return ctx->stop_code; }
+            return finish_interp(ctx->stop_code, steps, step_pc); }
     }
 }
 
@@ -542,3 +656,4 @@ void spu_dispatch(spu_context* ctx, uint32_t target) {
         target = next;
     }
 }
+#endif

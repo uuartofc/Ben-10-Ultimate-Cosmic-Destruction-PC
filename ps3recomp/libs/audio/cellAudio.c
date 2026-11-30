@@ -14,10 +14,12 @@
 
 #include "../../runtime/memory/vm.h"   /* vm_commit */
 #include "cellAudio.h"
+#include "audio_stretch.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_read64, vm_write32 */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <math.h>
 #include "ps3emu/log_first.h"
@@ -154,8 +156,113 @@ static int           s_mix_thread_live = 0;
 #endif
 static mutex_t       s_audio_mutex;
 
+/* A full-block DMA commits the FMOD mix before it signals completion. Keep
+ * that handoff ordered independently of the rotating guest read index. */
+#define AUDIO_DMA_QUEUE_BLOCKS 12u
+#define AUDIO_DMA_BLOCK_SAMPLES (CELL_AUDIO_BLOCK_SAMPLES * CELL_AUDIO_PORT_8CH)
+typedef struct {
+    u32 slot;
+    u64 sequence;
+    float samples[AUDIO_DMA_BLOCK_SAMPLES];
+} AudioDmaBlock;
+typedef struct {
+    u32 address, block_bytes, blocks;
+    u32 first, count;
+    u64 submitted, played, overflow, underrun;
+    u64 slot_sequence[CELL_AUDIO_BLOCK_32];
+    AudioDmaBlock completed[AUDIO_DMA_QUEUE_BLOCKS];
+} AudioDmaPort;
+static AudioDmaPort s_dma_ports[CELL_AUDIO_PORT_MAX];
+static AudioStretch s_stretch_ports[CELL_AUDIO_PORT_MAX];
+#ifdef _WIN32
+static SRWLOCK s_audio_dma_lock = SRWLOCK_INIT;
+#define audio_dma_lock() AcquireSRWLockExclusive(&s_audio_dma_lock)
+#define audio_dma_unlock() ReleaseSRWLockExclusive(&s_audio_dma_lock)
+#else
+static pthread_mutex_t s_audio_dma_lock = PTHREAD_MUTEX_INITIALIZER;
+#define audio_dma_lock() pthread_mutex_lock(&s_audio_dma_lock)
+#define audio_dma_unlock() pthread_mutex_unlock(&s_audio_dma_lock)
+#endif
+
+static void audio_dma_configure_port(u32 index, const AudioPortSlot* port)
+{
+    audio_dma_lock();
+    AudioDmaPort* dma = &s_dma_ports[index];
+    memset(dma, 0, offsetof(AudioDmaPort, completed));
+    const char* enabled = getenv("BEN10_AUDIO_DMA_FIFO");
+    if (enabled && *enabled == '1' && port && port->param.nChannel == CELL_AUDIO_PORT_8CH && port->buf_size) {
+        dma->address = (u32)port->port_addr;
+        dma->blocks = (u32)port->param.nBlock;
+        dma->block_bytes = port->buf_size / dma->blocks;
+    }
+    audio_dma_unlock();
+    audio_stretch_reset(&s_stretch_ports[index]);
+}
+
+static void audio_dma_release_block(AudioDmaPort* dma, const AudioDmaBlock* block)
+{
+    /* The producer may already have reused this guest slot. Release only
+     * the generation represented by this particular queued block. */
+    if (dma->slot_sequence[block->slot] == block->sequence) {
+        memset(vm_base + dma->address + block->slot * dma->block_bytes, 0, dma->block_bytes);
+        dma->slot_sequence[block->slot] = 0;
+    }
+    dma->first = (dma->first + 1) % AUDIO_DMA_QUEUE_BLOCKS;
+    --dma->count;
+}
+
+int cellAudioDmaPut(u32 ea, void* target, const void* source, u32 size)
+{
+    if (size != AUDIO_DMA_BLOCK_SAMPLES * sizeof(float) ||
+        ea < VM_AUDIO_BASE || ea - VM_AUDIO_BASE >= VM_AUDIO_SIZE) return 0;
+    const u32 index = (ea - VM_AUDIO_BASE) / VM_AUDIO_PORT_SIZE;
+    audio_dma_lock();
+    AudioDmaPort* dma = &s_dma_ports[index];
+    if (!dma->address || ea < dma->address || size != dma->block_bytes ||
+        (ea - dma->address) % size || (ea - dma->address) / size >= dma->blocks) {
+        audio_dma_unlock();
+        return 0;
+    }
+    if (dma->count == AUDIO_DMA_QUEUE_BLOCKS) {
+        audio_dma_release_block(dma, &dma->completed[dma->first]);
+        ++dma->overflow;
+    }
+    AudioDmaBlock* block = &dma->completed[(dma->first + dma->count) % AUDIO_DMA_QUEUE_BLOCKS];
+    block->slot = (ea - dma->address) / size;
+    block->sequence = ++dma->submitted;
+    dma->slot_sequence[block->slot] = block->sequence;
+    memcpy(target, source, size);
+    memcpy(block->samples, source, size);
+    ++dma->count;
+    audio_dma_unlock();
+    return 1;
+}
+
+static int audio_dma_take(u32 index, float* output, int expect_block)
+{
+    audio_dma_lock();
+    AudioDmaPort* dma = &s_dma_ports[index];
+    int result = 0;
+    if (dma->address) {
+        result = -1;
+        if (dma->count) {
+            const AudioDmaBlock* block = &dma->completed[dma->first];
+            memcpy(output, block->samples, dma->block_bytes);
+            audio_dma_release_block(dma, block);
+            ++dma->played;
+            result = 1;
+        } else if (expect_block) {
+            ++dma->underrun;
+        }
+    }
+    audio_dma_unlock();
+    return result;
+}
+
 /* Output mix buffer (stereo, one block worth) */
 static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
+static float s_previous_mix_tail[2];
+static int s_previous_mix_audible;
 
 /* ---------------------------------------------------------------------------
  * Host audio output backend
@@ -215,8 +322,6 @@ static int audio_backend_room(void)
     return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float)) <
            CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
 }
-
-static void audio_backend_wait(void) { SDL_Delay(1); }
 
 static u32 audio_backend_queued_samples(void)
 {
@@ -279,8 +384,8 @@ static int audio_backend_init(void)
     wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
     wfx.cbSize          = 0;
 
-    /* Request event-driven mode with a ~20ms buffer */
-    REFERENCE_TIME buf_duration = 200000; /* 20ms in 100ns units */
+    /* Allow the endpoint to refill across unrelated guest deadlines. */
+    REFERENCE_TIME buf_duration = 400000; /* 40ms in 100ns units */
     s_wasapi_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
     /* Shared mode only takes the device's own mix format unless the stream
@@ -331,6 +436,10 @@ static int audio_backend_init(void)
         return -1;
     }
 
+    BYTE* initial = NULL;
+    if (s_wasapi_buf_frames && SUCCEEDED(s_wasapi_render->lpVtbl->GetBuffer(
+            s_wasapi_render, s_wasapi_buf_frames, &initial)))
+        s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, s_wasapi_buf_frames, AUDCLNT_BUFFERFLAGS_SILENT);
     s_wasapi_client->lpVtbl->Start(s_wasapi_client);
     return 0;
 }
@@ -399,14 +508,6 @@ static int audio_backend_room(void)
     return (int)(s_wasapi_buf_frames - padding);
 }
 
-/* Block until the device has consumed some of its buffer. */
-static void audio_backend_wait(void)
-{
-    if (s_wasapi_event) WaitForSingleObject(s_wasapi_event, 10);
-    else Sleep(1);
-}
-
-
 #endif /* AUDIO_BACKEND_WASAPI */
 
 /* ---------------------------------------------------------------------------
@@ -427,8 +528,81 @@ static inline float ld_be_f32(const float* p)
     return f;
 }
 
-/* Mix one block from all active ports into s_mix_buffer (stereo float) */
-static void audio_mix_one_block(void)
+/* Limit discontinuities when a whole block is missing. Leave ordinary
+ * audio alone and keep the sample clock and guest read cursor unchanged. */
+static void audio_smooth_silence_edge(int audible)
+{
+    enum { FADE_FRAMES = 32 }; /* about 0.67 ms at 48 kHz */
+    if (audible != s_previous_mix_audible) {
+        for (u32 frame = 0; frame < FADE_FRAMES; ++frame) {
+            const float weight = (float)frame / (FADE_FRAMES - 1);
+            for (u32 channel = 0; channel < 2; ++channel) {
+                float* sample = &s_mix_buffer[frame * 2 + channel];
+                if (audible) *sample *= weight;
+                else *sample = s_previous_mix_tail[channel] * (1.0f - weight);
+            }
+        }
+    }
+    memcpy(s_previous_mix_tail, &s_mix_buffer[(CELL_AUDIO_BLOCK_SAMPLES - 1) * 2],
+           sizeof(s_previous_mix_tail));
+    s_previous_mix_audible = audible;
+}
+
+static void audio_mix_port_samples(float* output, const float* src, u32 channels, float level)
+{
+    for (u32 frame = 0; frame < CELL_AUDIO_BLOCK_SAMPLES; ++frame) {
+        const float* sample = src + frame * channels;
+        float left = ld_be_f32(sample) * level;
+        float right = channels >= 2 ? ld_be_f32(sample + 1) * level : left;
+        if (channels == CELL_AUDIO_PORT_8CH) {
+            const float center = ld_be_f32(sample + 2) * 0.707f;
+            const float lfe = ld_be_f32(sample + 3) * 0.5f;
+            left += level * (center + lfe + ld_be_f32(sample + 4) * 0.5f + ld_be_f32(sample + 6) * 0.3f);
+            right += level * (center + lfe + ld_be_f32(sample + 5) * 0.5f + ld_be_f32(sample + 7) * 0.3f);
+        }
+        output[frame * 2] += left;
+        output[frame * 2 + 1] += right;
+    }
+}
+
+static int audio_mix_stretched(u32 index, float level)
+{
+    AudioStretch* stretch = &s_stretch_ports[index];
+    float completed[AUDIO_DMA_BLOCK_SAMPLES];
+    const unsigned frames = CELL_AUDIO_BLOCK_SAMPLES;
+    while (stretch->input_frames + frames <= STRETCH_INPUT) {
+        const int result = audio_dma_take(index, completed, 0);
+        if (!result) return 0;
+        if (result < 0) break;
+        float* dst = stretch->input + stretch->input_frames * 2;
+        memset(dst, 0, frames * 2 * sizeof(float));
+        audio_mix_port_samples(dst, completed, CELL_AUDIO_PORT_8CH, level);
+        stretch->input_frames += frames;
+    }
+
+    if (++stretch->ticks >= 24) {
+        audio_dma_lock();
+        const AudioDmaPort* dma = &s_dma_ports[index];
+        const u64 submitted = dma->submitted;
+        const u32 queued = dma->count;
+        audio_dma_unlock();
+        const float produced = (float)(submitted - stretch->last_submitted) / (float)stretch->ticks;
+        const float correction = fminf(0.12f, 0.035f * (float)queued);
+        const float target = fminf(1.12f, fmaxf(0.25f, produced + correction));
+        stretch->rate += (target - stretch->rate) * 0.48f;
+        stretch->last_submitted = submitted;
+        stretch->ticks = 0;
+    }
+
+    if (!stretch->output_frames && !audio_stretch_render(stretch)) return 1;
+    const float* src = stretch->output + (STRETCH_HOP - stretch->output_frames) * 2;
+    for (u32 i = 0; i < frames * 2; ++i) s_mix_buffer[i] += src[i];
+    stretch->output_frames -= frames;
+    return 1;
+}
+
+/* Mix one block into stereo PCM and report whether the guest mix had signal. */
+static int audio_mix_one_block(void)
 {
     memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
 
@@ -486,36 +660,20 @@ static void audio_mix_one_block(void)
                         p, (unsigned long long)port->read_index, block_idx, map);
             } } }
 
-        for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
-            float left, right;
-            if (nch >= 2) {
-                left  = ld_be_f32(&src[s * nch + 0]) * level;
-                right = ld_be_f32(&src[s * nch + 1]) * level;
-            } else {
-                /* Mono: duplicate to both channels */
-                left = right = ld_be_f32(&src[s]) * level;
-            }
-
-            /* If 7.1, mix center and other channels into stereo */
-            if (nch == 8) {
-                float center = ld_be_f32(&src[s * 8 + 2]) * level * 0.707f;
-                float lfe    = ld_be_f32(&src[s * 8 + 3]) * level * 0.5f;
-                float rl     = ld_be_f32(&src[s * 8 + 4]) * level * 0.5f;
-                float rr     = ld_be_f32(&src[s * 8 + 5]) * level * 0.5f;
-                float sl     = ld_be_f32(&src[s * 8 + 6]) * level * 0.3f;
-                float sr     = ld_be_f32(&src[s * 8 + 7]) * level * 0.3f;
-                left  += center + lfe + rl + sl;
-                right += center + lfe + rr + sr;
-            }
-
-            s_mix_buffer[s * 2 + 0] += left;
-            s_mix_buffer[s * 2 + 1] += right;
+        static int stretch_enabled = -1;
+        if (stretch_enabled < 0) {
+            const char* flag = getenv("BEN10_AUDIO_STRETCH");
+            stretch_enabled = flag && *flag == '1';
         }
-
-        /* Firmware clears a ring-buffer block after consuming it. Besides
-         * preventing stale PCM from replaying when a producer stalls, the
-         * cleared block is an observable consumption signal for producers. */
-        memset(src, 0, CELL_AUDIO_BLOCK_SAMPLES * nch * sizeof(float));
+        const int stretched = stretch_enabled && nch == CELL_AUDIO_PORT_8CH && audio_mix_stretched((u32)p, level);
+        if (!stretched) {
+            float completed[AUDIO_DMA_BLOCK_SAMPLES];
+            const int dma = nch == CELL_AUDIO_PORT_8CH ? audio_dma_take((u32)p, completed, 1) : 0;
+            if (dma >= 0) audio_mix_port_samples(s_mix_buffer, dma ? completed : src, nch, level);
+            /* Clear directly mixed ring buffers. DMA slots are released
+             * by their matched sequence while holding the publication lock. */
+            if (!dma) memset(src, 0, CELL_AUDIO_BLOCK_SAMPLES * nch * sizeof(float));
+        }
 
         /* Keep the monotonic counter for tags/timestamps, but publish the
          * ring slot to the guest. SurMixer multiplies this value by the block
@@ -527,11 +685,15 @@ static void audio_mix_one_block(void)
 
     mutex_unlock(&s_audio_mutex);
 
-    /* Clip to [-1.0, 1.0] */
+    int audible = 0;
+    /* Clip to [-1.0, 1.0] and measure the original mix before smoothing. */
     for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
         if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
         if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
+        audible |= s_mix_buffer[i] != 0.0f;
     }
+    audio_smooth_silence_edge(audible);
+    return audible;
 }
 
 /* ---------------------------------------------------------------------------
@@ -544,80 +706,159 @@ static void audio_notify_event_queues(void)
      * registered notify queue, so the game's audio loop (blocked on
      * sys_event_queue_receive) wakes once per block and writes the next one.
      * Resolve the queue by its ipc_key (set via cellAudioSetNotifyEventQueue). */
+    AudioNotifySlot queues[CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES];
+    mutex_lock(&s_audio_mutex);
+    memcpy(queues, s_notify_queues, sizeof queues);
+    mutex_unlock(&s_audio_mutex);
     for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++) {
-        if (!s_notify_queues[i].in_use) continue;
-        uint32_t qid = sys_event_find_queue_by_key(s_notify_queues[i].key);
+        if (!queues[i].in_use) continue;
+        uint32_t qid = sys_event_find_queue_by_key(queues[i].key);
         if (qid)
-            sys_event_queue_push_by_id(qid, s_notify_queues[i].key,
+            sys_event_queue_push_by_id(qid, queues[i].key,
                                        0 /*CELL_AUDIO_EVENT_MIX*/, 0, 0);
     }
 }
 
 #ifdef _WIN32
+enum { AUDIO_PENDING_BLOCKS = 6 };
+
+typedef struct {
+    float blocks[AUDIO_PENDING_BLOCKS][CELL_AUDIO_BLOCK_SAMPLES * 2];
+    unsigned head, count;
+} AudioPending;
+
+static void audio_pending_drain(AudioPending* pending)
+{
+    while (pending->count) {
+        const int room = audio_backend_room();
+        if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) return;
+        if (room >= 0) audio_backend_submit(pending->blocks[pending->head], CELL_AUDIO_BLOCK_SAMPLES);
+        pending->head = (pending->head + 1) % AUDIO_PENDING_BLOCKS;
+        --pending->count;
+    }
+}
+
+static void audio_pending_push(AudioPending* pending, const float* block)
+{
+    if (pending->count == AUDIO_PENDING_BLOCKS) {
+        pending->head = (pending->head + 1) % AUDIO_PENDING_BLOCKS;
+        --pending->count;
+        g_audio_dropped += CELL_AUDIO_BLOCK_SAMPLES;
+    }
+    const unsigned slot = (pending->head + pending->count) % AUDIO_PENDING_BLOCKS;
+    memcpy(pending->blocks[slot], block, sizeof pending->blocks[slot]);
+    ++pending->count;
+}
+
 static unsigned __stdcall audio_mix_thread_func(void* arg)
 {
     (void)arg;
     printf("[cellAudio] Mixing thread started\n");
-
-    /* Pace to the device clock. The PS3 consumes one block every 5.33 ms;
-     * the old Sleep(2)/Sleep(5) loop keyed on a queue depth the 1056-frame
-     * WASAPI buffer can never reach, so it mixed ~225 blocks/s and the device
-     * dropped the surplus: 20% of the audio thrown away, and a guest mixer
-     * (GH3's FMOD) that could not keep ahead of the read index played gaps.
-     * With no device, pace on the performance counter instead. */
-    LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
-    unsigned long long blocks = 0;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                         TIMER_MODIFY_STATE | SYNCHRONIZE);
+    LARGE_INTEGER frequency, now;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+    const LONGLONG block_ticks = frequency.QuadPart * CELL_AUDIO_BLOCK_SAMPLES / CELL_AUDIO_SAMPLE_RATE;
+    const LONGLONG block_fraction = frequency.QuadPart * CELL_AUDIO_BLOCK_SAMPLES % CELL_AUDIO_SAMPLE_RATE;
+    LONGLONG deadline = now.QuadPart;
+    LONGLONG fraction = 0;
+    unsigned late = 0;
+    AudioPending pending = {0};
     while (s_mix_thread_running) {
-        const int room = audio_backend_room();
-        if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
-        if (room < 0) {
-            LARGE_INTEGER now; QueryPerformanceCounter(&now);
-            const long long due = q0.QuadPart +
-                (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
-            if (now.QuadPart < due) { Sleep(1); continue; }
-            /* More than 50 ms behind (device just went away, a debugger
-             * stop): drop the backlog instead of mixing it in a burst. */
-            if (now.QuadPart - due > qf.QuadPart / 20)
-                q0.QuadPart = now.QuadPart -
-                    (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
-        }
-        blocks++;
-        /* Mix and submit one block */
-        audio_mix_one_block();
-        /* AUDIO_PEAK=1: report the mixed block's peak amplitude periodically so
-         * "is any port producing sound" is answerable (LBP Bink movie audio). */
-        { static int _ap = -1; if (_ap < 0) _ap = getenv("AUDIO_PEAK") ? 1 : 0;
-          if (_ap) { static unsigned _n = 0; float pk = 0.0f;
-            for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
-                float a = s_mix_buffer[i]; if (a < 0) a = -a; if (a > pk) pk = a; }
-            if ((++_n % 200) == 0 || (pk > 0.001f && _n < 40))
-                fprintf(stderr, "[audio-peak] block#%u peak=%.4f\n", _n, pk); } }
-        /* AUDIO_WAV=<file>: append the final mix as raw f32le stereo 48 kHz
-         * (ffmpeg -f f32le -ar 48000 -ac 2 -i <file>). */
-        { static FILE* _wf = (FILE*)-1;
-          if (_wf == (FILE*)-1) { const char* e = getenv("AUDIO_WAV"); _wf = e ? fopen(e, "wb") : NULL; }
-          if (_wf) fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, _wf); }
-        audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
-        /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */
-        { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
-          if (on) { static ULONGLONG t0; static unsigned n, z; static unsigned long long d0;
-            ULONGLONG now = GetTickCount64(); if (!t0) t0 = now; n++;
-            { int nz = 0; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
-              if (!nz) z++; }
-            if (now - t0 >= 5000) {
-                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, device buf %u%c",
-                        n * 1000.0 / (now - t0), n ? 100.0 * z / n : 0.0, (g_audio_dropped - d0) * 1000.0 / (now - t0),
-                #if AUDIO_BACKEND_WASAPI
-                        (unsigned)s_wasapi_buf_frames, 10);
-#else
-                        0u, 10);
+        audio_pending_drain(&pending);
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart < deadline) {
+            LARGE_INTEGER remaining;
+            remaining.QuadPart = -1 - (deadline - now.QuadPart) * 10000000LL / frequency.QuadPart;
+            if (timer && SetWaitableTimer(timer, &remaining, 0, NULL, NULL, FALSE)) {
+#if AUDIO_BACKEND_WASAPI
+                if (s_wasapi_event && pending.count) {
+                    HANDLE wakes[] = {timer, s_wasapi_event};
+                    WaitForMultipleObjects(2, wakes, FALSE, 10);
+                } else
 #endif
-                n = z = 0; d0 = g_audio_dropped; t0 = now; } } }
+                    WaitForSingleObject(timer, 10);
+            } else Sleep(1);
+            continue;
+        }
 
-        /* Notify event queues */
+        /* Advance the guest clock once per audio period. The Windows device
+         * may consume several blocks at once without advancing that clock. */
+        if (now.QuadPart - deadline >= block_ticks) {
+            deadline = now.QuadPart;
+            ++late;
+        }
+        deadline += block_ticks;
+        fraction += block_fraction;
+        if (fraction >= CELL_AUDIO_SAMPLE_RATE) {
+            ++deadline;
+            fraction -= CELL_AUDIO_SAMPLE_RATE;
+        }
+        const int audible = audio_mix_one_block();
         audio_notify_event_queues();
+        audio_pending_push(&pending, s_mix_buffer);
+
+        { static int peaks = -1;
+          if (peaks < 0) peaks = getenv("AUDIO_PEAK") != NULL;
+          if (peaks) {
+              static unsigned blocks;
+              float peak = 0;
+              for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; ++i) {
+                  const float amplitude = fabsf(s_mix_buffer[i]);
+                  if (amplitude > peak) peak = amplitude;
+              }
+              ++blocks;
+              if (blocks % 200 == 0 || (peak > 0.001f && blocks < 40))
+                  fprintf(stderr, "[audio-peak] block#%u peak=%.4f\n", blocks, peak);
+          } }
+        { static FILE* dump;
+          static int dump_initialized;
+          if (!dump_initialized) {
+              const char* path = getenv("AUDIO_WAV");
+              dump = path ? fopen(path, "wb") : NULL;
+              dump_initialized = 1;
+          }
+          if (dump) fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, dump); }
+        { static int trace = -1;
+          if (trace < 0) trace = getenv("AUDIO_RATE") != NULL;
+          if (trace) {
+              static ULONGLONG window_start;
+              static unsigned blocks, silent;
+              static unsigned long long dropped_start;
+              const ULONGLONG wall = GetTickCount64();
+              if (!window_start) window_start = wall;
+              ++blocks;
+              silent += !audible;
+              const ULONGLONG elapsed = wall - window_start;
+              if (elapsed >= 5000) {
+                  fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, device buf %u, missed deadlines %u\n",
+                          blocks * 1000.0 / elapsed, 100.0 * silent / blocks,
+                          (g_audio_dropped - dropped_start) * 1000.0 / elapsed,
+#if AUDIO_BACKEND_WASAPI
+                          (unsigned)s_wasapi_buf_frames,
+#else
+                          0u,
+#endif
+                          late);
+                  audio_dma_lock();
+                  for (u32 i = 0; i < CELL_AUDIO_PORT_MAX; ++i) {
+                      const AudioDmaPort* dma = &s_dma_ports[i];
+                      if (dma->submitted)
+                          fprintf(stderr, "[audio-dma] port %u submitted=%llu played=%llu overflow=%llu underrun=%llu\n",
+                                  i, (unsigned long long)dma->submitted, (unsigned long long)dma->played,
+                                  (unsigned long long)dma->overflow, (unsigned long long)dma->underrun);
+                  }
+                  audio_dma_unlock();
+                  blocks = silent = late = 0;
+                  dropped_start = g_audio_dropped;
+                  window_start = wall;
+              }
+          } }
     }
 
+    if (timer) CloseHandle(timer);
     printf("[cellAudio] Mixing thread stopped\n");
     return 0;
 }
@@ -710,6 +951,8 @@ s32 cellAudioInit(void)
 
     memset(s_ports, 0, sizeof(s_ports));
     memset(s_notify_queues, 0, sizeof(s_notify_queues));
+    memset(s_previous_mix_tail, 0, sizeof(s_previous_mix_tail));
+    s_previous_mix_audible = 0;
     mutex_init(&s_audio_mutex);
 
     if (audio_backend_init() < 0) {
@@ -748,6 +991,7 @@ s32 cellAudioQuit(void)
     /* Port buffers live in the guest vm_base arena (bump-allocated, not host
      * malloc) -- just drop the references; never free() them. */
     for (int i = 0; i < CELL_AUDIO_PORT_MAX; i++) {
+        audio_dma_configure_port((u32)i, NULL);
         s_ports[i].buffer = NULL;
         s_ports[i].in_use = 0;
         s_ports[i].running = 0;
@@ -859,6 +1103,7 @@ s32 cellAudioPortClose(u32 portNum)
      * not a host malloc -- do NOT free() it (that corrupts the host heap).
      * The guest window is reclaimed wholesale when vm_base is released. */
     s_ports[portNum].buffer = NULL;
+    audio_dma_configure_port(portNum, NULL);
 
     s_ports[portNum].in_use  = 0;
     s_ports[portNum].running = 0;
@@ -881,6 +1126,7 @@ s32 cellAudioPortStart(u32 portNum)
         return CELL_AUDIO_ERROR_PORT_ALREADY_RUN;
 
     mutex_lock(&s_audio_mutex);
+    audio_dma_configure_port(portNum, &s_ports[portNum]);
     s_ports[portNum].running = 1;
     mutex_unlock(&s_audio_mutex);
 
@@ -901,6 +1147,7 @@ s32 cellAudioPortStop(u32 portNum)
         return CELL_AUDIO_ERROR_PORT_NOT_RUN;
 
     mutex_lock(&s_audio_mutex);
+    audio_dma_configure_port(portNum, NULL);
     s_ports[portNum].running = 0;
     mutex_unlock(&s_audio_mutex);
 
@@ -959,9 +1206,8 @@ s32 cellAudioGetPortTimestamp(u32 portNum, u64 tag, u64* stamp)
 
 /* cellAudioCreateNotifyEventQueue(sys_event_queue_t* id, u64* key)
  *
- * Creates the queue the game will block on for audio-period events, and
- * registers it for notification in one step -- the game never calls
- * SetNotifyEventQueue for this one.
+ * Create and subscribe the queue in one step for clients that only use this
+ * call. SetNotifyEventQueue is idempotent for clients that also subscribe it.
  *
  * This was missing entirely. YDKJ imports it, got the unimplemented-NID path,
  * and then blocked on an id nothing had created: sys_event_queue_receive
@@ -1020,13 +1266,21 @@ s32 cellAudioSetNotifyEventQueue(u64 key)
 
     mutex_lock(&s_audio_mutex);
 
+    int free_slot = -1;
     for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++) {
-        if (!s_notify_queues[i].in_use) {
-            s_notify_queues[i].in_use = 1;
-            s_notify_queues[i].key = key;
+        const AudioNotifySlot* slot = &s_notify_queues[i];
+        if (slot->in_use && slot->key == key) {
             mutex_unlock(&s_audio_mutex);
             return CELL_OK;
         }
+        if (!slot->in_use && free_slot < 0)
+            free_slot = i;
+    }
+    if (free_slot >= 0) {
+        s_notify_queues[free_slot].in_use = 1;
+        s_notify_queues[free_slot].key = key;
+        mutex_unlock(&s_audio_mutex);
+        return CELL_OK;
     }
 
     mutex_unlock(&s_audio_mutex);

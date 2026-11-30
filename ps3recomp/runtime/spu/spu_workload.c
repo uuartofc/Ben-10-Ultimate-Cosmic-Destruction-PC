@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps3emu/log_first.h"
+#include "ps3emu/ps3_bink_trace.h"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -51,20 +52,21 @@ typedef struct {
     spu_lifted_entry_fn fn;
     int                 image_id;
     const char*         name;
+    int                 task_async;
 } spu_workload_entry;
 
 static spu_workload_entry s_registry[SPU_WORKLOAD_MAX];
 static unsigned           s_registry_count = 0;
 
-void spu_workload_register_img(uint64_t fingerprint, spu_lifted_entry_fn fn,
-                               int image_id, const char* name)
+static void register_workload(uint64_t fingerprint, spu_lifted_entry_fn fn,
+                              int image_id, const char* name, int task_async)
 {
-    if (!fn) return;
     for (unsigned i = 0; i < s_registry_count; i++) {
         if (s_registry[i].fp == fingerprint) {     /* idempotent on fingerprint */
             s_registry[i].fn       = fn;
             s_registry[i].image_id = image_id;
             s_registry[i].name     = name;
+            s_registry[i].task_async = task_async;
             return;
         }
     }
@@ -77,7 +79,25 @@ void spu_workload_register_img(uint64_t fingerprint, spu_lifted_entry_fn fn,
     s_registry[s_registry_count].fn       = fn;
     s_registry[s_registry_count].image_id = image_id;
     s_registry[s_registry_count].name     = name;
+    s_registry[s_registry_count].task_async = task_async;
     s_registry_count++;
+}
+
+void spu_workload_register_img(uint64_t fingerprint, spu_lifted_entry_fn fn,
+                               int image_id, const char* name)
+{
+    if (fn) register_workload(fingerprint, fn, image_id, name, 0);
+}
+
+void spu_workload_register_interpreted_async(uint64_t fingerprint, const char* name)
+{
+    register_workload(fingerprint, NULL, -1, name, 1);
+}
+
+void spu_workload_register_task_async(uint64_t fingerprint, spu_lifted_entry_fn fn,
+                                      int image_id, const char* name)
+{
+    if (fn) register_workload(fingerprint, fn, image_id, name, 1);
 }
 
 void spu_workload_register(uint64_t fingerprint, spu_lifted_entry_fn fn,
@@ -89,7 +109,7 @@ void spu_workload_register(uint64_t fingerprint, spu_lifted_entry_fn fn,
 spu_lifted_entry_fn spu_workload_find(uint64_t fingerprint)
 {
     for (unsigned i = 0; i < s_registry_count; i++)
-        if (s_registry[i].fp == fingerprint)
+        if (s_registry[i].fp == fingerprint && !s_registry[i].task_async)
             return s_registry[i].fn;
     return NULL;
 }
@@ -97,7 +117,7 @@ spu_lifted_entry_fn spu_workload_find(uint64_t fingerprint)
 spu_lifted_entry_fn spu_workload_find_img(uint64_t fingerprint, int* image_id_out)
 {
     for (unsigned i = 0; i < s_registry_count; i++)
-        if (s_registry[i].fp == fingerprint) {
+        if (s_registry[i].fp == fingerprint && s_registry[i].fn && !s_registry[i].task_async) {
             if (image_id_out) *image_id_out = s_registry[i].image_id;
             return s_registry[i].fn;
         }
@@ -202,10 +222,8 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
     if (!image || image_size == 0) return 0;
 
     uint64_t fp = spu_workload_fingerprint(image, image_size);
-    spu_lifted_entry_fn fn = NULL;
     int image_id = 0;
-    for (unsigned i = 0; i < s_registry_count; i++)
-        if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
+    spu_lifted_entry_fn fn = spu_workload_find_img(fp, &image_id);
     if (!fn) {
         fprintf(stderr,
             "[spu_workload] dispatch MISS fp=0x%016llX size=%u "
@@ -254,6 +272,8 @@ typedef struct {
     int                 have_r3;
     uint32_t            taskset_ea;   /* captured race-free at dispatch (globals get clobbered) */
     uint32_t            taskid;
+    uint8_t*            task_ls;
+    uint32_t            task_entry;
 } spu_async_job;
 
 /* ---- Persistent per-taskset local store (LBP_PERSIST_LS) ------------------
@@ -515,7 +535,7 @@ static void spu_async_run(spu_async_job* j)
      * back to a fresh per-dispatch LS when disabled / no taskset. */
     spu_ts_ls_slot* ts_slot = NULL;
     int did_load = 0;           /* whether THIS dispatch (re)loaded the image */
-    if (spu_persist_ls_enabled() && j->taskset_ea && j->image_id != 22)
+    if (!j->task_ls && spu_persist_ls_enabled() && j->taskset_ea && j->image_id != 22)
         ts_slot = ts_ls_get(j->taskset_ea, j->taskid);
     uint8_t* ls;
     if (ts_slot) {
@@ -530,14 +550,16 @@ static void spu_async_run(spu_async_job* j)
             fprintf(stderr, "[persist-ls] taskset=0x%08X task=%u image=%d %s\n",
                     j->taskset_ea, j->taskid, j->image_id,
                     ts_slot->loaded ? "REUSE (state retained)" : "first load"); fflush(stderr); }
+    } else if (j->task_ls) {
+        ls = j->task_ls;
     } else {
         ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
     }
     if (ls) {
-        uint32_t entry = 0;
+        uint32_t entry = j->task_entry;
         /* Load the image only on a taskset's FIRST task (or every dispatch when
          * not persisting) -- reusing preserves the prior task's LS state. */
-        int loaded = (ts_slot && ts_slot->loaded)
+        int loaded = j->task_ls || (ts_slot && ts_slot->loaded)
                    ? 1
                    : (did_load = 1, spu_elf_load_to_ls(j->image, j->image_size, ls, &entry));
         if (ts_slot && did_load && loaded) ts_slot->loaded = 1;
@@ -700,7 +722,7 @@ static void spu_async_run(spu_async_job* j)
              * Planting it makes the mixer read the real FMOD control block
              * (0x0094F5xx) and the EventFlag handshake completes. Default ON;
              * LBP_NO_TASKSET restores the old direct-dispatch for comparison. */
-            if (j->image_id != 22 && !getenv("LBP_NO_TASKSET")) {
+            if (j->task_ls || (j->image_id != 22 && !getenv("LBP_NO_TASKSET"))) {
                 extern uint64_t spurs_pm_build_context(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
                 /* Use the taskset+taskid captured for THIS job at dispatch (not the
                  * globals, which the next CreateTask clobbers -- the race that made
@@ -795,8 +817,32 @@ static void spu_async_run(spu_async_job* j)
                 #undef RDBE32
             }
             spu_serial_acquire();       /* one SPU task runs at a time (LBP_SPU_SERIAL) */
-            int32_t rc = spu_run_lifted_job_abi(j->fn, ls, j->args_ea, j->image_id,
-                                                1, j->have_r3 ? j->r3 : 0, 0);
+            int32_t rc;
+            if (j->task_ls) {
+                fprintf(stderr, "[spu_workload] %s_START taskset=0x%08X task=%u ls_pc=0x%05X\n",
+                        j->fn ? "AOT" : "INTERPRETER", j->taskset_ea, j->taskid, entry);
+                const int trace_bink = ps3_bink_trace_enabled();
+                if (trace_bink) {
+                    const uint32_t seq = ps3_bink_trace_next();
+                    if (seq <= 8192)
+                        fprintf(stderr, "[bink-progress] seq=%u tick_us=%llu event=task_start "
+                            "host_tid=%u taskset=0x%08X task_id=%u args=0x%08X pc=0x%05X\n",
+                            seq, (unsigned long long)(ps3_ft_now() / 1000u),
+                            ps3_bink_trace_host_thread(), j->taskset_ea, j->taskid, j->args_ea, entry);
+                }
+                rc = spu_run_job_abi(j->fn, ls, j->args_ea, j->image_id, 1, NULL, NULL, entry);
+                if (trace_bink) {
+                    const uint32_t seq = ps3_bink_trace_next();
+                    if (seq <= 8192)
+                        fprintf(stderr, "[bink-progress] seq=%u tick_us=%llu event=task_end "
+                            "host_tid=%u taskset=0x%08X task_id=%u args=0x%08X rc=%d\n",
+                            seq, (unsigned long long)(ps3_ft_now() / 1000u),
+                            ps3_bink_trace_host_thread(), j->taskset_ea, j->taskid, j->args_ea, rc);
+                }
+            } else {
+                rc = spu_run_lifted_job_abi(j->fn, ls, j->args_ea, j->image_id,
+                                            1, j->have_r3 ? j->r3 : 0, 0);
+            }
             /* YDKJ_CRI_RESUME: a real SPURS task is PERSISTENT -- on yield (num=0)
              * the kernel re-enters it when work is signaled. Our HLE runs it once,
              * so it polls the (concurrently PPU-updated) eaContext, finds no work,
@@ -847,8 +893,7 @@ static void spu_async_run(spu_async_job* j)
                   FILE* f = fopen(path, "wb");
                   if (f) { fwrite(ls, 1, SPU_LS_SIZE, f); fclose(f);
                       fprintf(stderr, "[spu_workload] wrote local store -> %s\n", path); } } }
-            fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
-                    "(job ran to completion, did not loop)\n", j->image_id, rc);
+            fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d\n", j->image_id, rc);
             spu_serial_release();
             if (j->taskset_ea) spu_taskset_task_exited(j->taskset_ea, j->taskid);
         }
@@ -890,10 +935,8 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
     if (!image || image_size == 0) return 0;
 
     uint64_t fp = spu_workload_fingerprint(image, image_size);
-    spu_lifted_entry_fn fn = NULL;
     int image_id = 0;
-    for (unsigned i = 0; i < s_registry_count; i++)
-        if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
+    spu_lifted_entry_fn fn = spu_workload_find_img(fp, &image_id);
     if (!fn) {
         /* Capped: an unlifted job a title dispatches every frame (Tornado
          * Outbreak's Wwise audio jobs) wrote 2 GB of these in three minutes,
@@ -1308,9 +1351,17 @@ int spu_workload_dispatch_task_async(const uint8_t* image, uint32_t image_size,
     uint64_t fp = spu_workload_fingerprint(image, image_size);
     spu_lifted_entry_fn fn = NULL;
     int image_id = 0;
-    for (unsigned i = 0; i < s_registry_count; i++)
-        if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
-    if (!fn) {
+    int task_async = 0;
+    for (unsigned i = 0; i < s_registry_count; i++) {
+        const spu_workload_entry* candidate = &s_registry[i];
+        if (candidate->fp != fp) continue;
+        if (candidate->task_async && (!taskset_ea || taskid >= 128)) break;
+        fn = candidate->fn;
+        image_id = candidate->image_id;
+        task_async = candidate->task_async;
+        break;
+    }
+    if (!fn && !task_async) {
         /* SPU_DUMP_MISS also applies here. The sync path has written the
          * unrecognised image out for a while and the async path did not, so a
          * workload policy module -- which is always dispatched async, being a
@@ -1337,8 +1388,20 @@ int spu_workload_dispatch_task_async(const uint8_t* image, uint32_t image_size,
         return 0;
     }
 
-    spu_async_job* j = (spu_async_job*)malloc(sizeof(*j));
+    spu_async_job* j = (spu_async_job*)calloc(1, sizeof(*j));
     if (!j) return 0;
+    if (task_async) {
+        j->task_ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
+        if (!j->task_ls ||
+            !spu_elf_load_to_ls(image, image_size, j->task_ls, &j->task_entry) ||
+            j->task_entry >= SPU_LS_SIZE || (j->task_entry & 3u)) {
+            fprintf(stderr, "[spu_workload] TASK_LOAD_REJECT fp=0x%016llX\n",
+                    (unsigned long long)fp);
+            free(j->task_ls);
+            free(j);
+            return 0;
+        }
+    }
     j->image = image; j->image_size = image_size; j->args_ea = args_ea;
     j->fn = fn; j->image_id = image_id;
     j->taskset_ea = taskset_ea;
@@ -1348,7 +1411,7 @@ int spu_workload_dispatch_task_async(const uint8_t* image, uint32_t image_size,
      * async SPU thread reading it later would race the PPU stack. word1 is
      * overridden to args_ea (eaContext) in spu_run_lifted_job_abi. */
     j->have_r3 = 0;
-    if (args_ea) {
+    if (!task_async && args_ea) {
         extern uint8_t* vm_base;
         const uint8_t* c = vm_base + args_ea + 0x10;
         for (int k = 0; k < 4; k++)
@@ -1360,7 +1423,7 @@ int spu_workload_dispatch_task_async(const uint8_t* image, uint32_t image_size,
     fprintf(stderr,
         "[spu_workload] dispatch HIT (async) fp=0x%016llX args=0x%08X image=%d -> spawning thread\n",
         (unsigned long long)fp, args_ea, image_id);
-    if (args_ea) { extern uint8_t* vm_base; const uint8_t* c = vm_base + args_ea;
+    if (!task_async && args_ea) { extern uint8_t* vm_base; const uint8_t* c = vm_base + args_ea;
         static int _d=0; if (PS3_LOG_FIRST(_d, 1)) {
             /* Dump a larger window of the task context buffer + scan for any word
              * that looks like the LS[0xBEC0] target (i.e. a small LS-range value),
@@ -1423,7 +1486,10 @@ int spu_workload_dispatch_task_async(const uint8_t* image, uint32_t image_size,
 #endif
     if (started) spu_taskset_mark(taskset_ea, taskid, 1);
     if (take_lock) spu_taskset_admission_unlock();
-    if (!started) free(j);
+    if (!started) {
+        free(j->task_ls);
+        free(j);
+    }
     return started;
 }
 

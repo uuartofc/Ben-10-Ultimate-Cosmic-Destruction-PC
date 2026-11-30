@@ -39,10 +39,13 @@ extern uint8_t* vm_base;
  * `rdch SPU_RdInMbox` returns it -- this is how a persistent-worker sim SPU
  * receives its per-frame work-descriptor EA (delivered by the game's per-frame
  * event-port send). 0 for the initial group_start run. */
-static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc,
-                                         const uint64_t args[4], int image_id,
-                                         uint32_t spu_id, uint32_t group_id,
-                                         uint32_t inmbox_val)
+static inline int32_t spu_run_interp_thread(uint8_t* local_store, uint32_t entry_pc,
+                                           const uint64_t args[4], int image_id,
+                                           uint32_t spu_id, uint32_t group_id,
+                                           uint32_t inmbox_val,
+                                           int (*receive_event)(spu_context*),
+                                           const int32_t* stop_requested,
+                                           int (*audio_dma_put)(uint32_t, void*, const void*, uint32_t))
 {
     spu_context ctx;
     spu_context_init(&ctx, 0);
@@ -55,6 +58,9 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
      * the waiting PPU. */
     ctx.spu_id       = spu_id;
     ctx.spu_group_id = group_id;
+    ctx.receive_event = receive_event;
+    ctx.interp_stop_requested = stop_requested;
+    ctx.audio_dma_put = audio_dma_put;
     /* SPU_CTX_LOG=1: one line per job context, with its address. "Three
      * contexts for one dispatch" is otherwise unanswerable -- every other
      * probe sees contexts only once they reserve. */
@@ -79,7 +85,7 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
      * queue 1:1 with frames. Per-context, so concurrent SPUs can't race.
      * ponytail: end-of-run check, not a channel-level counter -- the context
      * already records which mailbox the run last used. */
-    if (!spu_channel_has_data(&ctx.ch_out_intr_mbox) &&
+    if (!receive_event && !spu_channel_has_data(&ctx.ch_out_intr_mbox) &&
          spu_channel_has_data(&ctx.ch_out_mbox)) {
         extern void (*g_spu_out_mbox_hook)(uint32_t, uint32_t, int, uint32_t);
         if (g_spu_out_mbox_hook)
@@ -93,6 +99,15 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
     spu_coh_unregister(&ctx);
     spu_mfc_release(&ctx);   /* or its MFC slot leaks and later SPUs share one engine */
     return (int32_t)ctx.stop_code;
+}
+
+static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc,
+                                         const uint64_t args[4], int image_id,
+                                         uint32_t spu_id, uint32_t group_id,
+                                         uint32_t inmbox_val)
+{
+    return spu_run_interp_thread(local_store, entry_pc, args, image_id,
+                                 spu_id, group_id, inmbox_val, NULL, NULL, NULL);
 }
 
 /* Run a lifted SPU job. `local_store` (256 KB, may be NULL) is the SPU thread's
@@ -137,15 +152,20 @@ typedef struct spu_run_opts {
     uint32_t group_id;
 } spu_run_opts;
 
-static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
-                                             uint8_t* local_store,
-                                             uint32_t args_ea,
-                                             int image_id,
-                                             int spurs_task_abi,
-                                             const uint32_t* r3_override,
-                                             const spu_run_opts* opts)
+static inline void spu_run_interpreter_entry(spu_context* ctx)
 {
-    if (!entry) return -1;
+    spu_interp_run(ctx, ctx->pc);
+}
+
+static inline int32_t spu_run_job_abi(spu_lifted_entry_fn entry,
+                                      uint8_t* local_store,
+                                      uint32_t args_ea,
+                                      int image_id,
+                                      int spurs_task_abi,
+                                      const uint32_t* r3_override,
+                                      const spu_run_opts* opts,
+                                      uint32_t interpreter_entry)
+{
     spu_context ctx;
     spu_context_init(&ctx, 0);
     { static int s_cl = -1;
@@ -283,8 +303,18 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
         fflush(stderr);
     }
     int _halted = 0;
+    const int interpreted = entry == NULL;
+    if (interpreter_entry) ctx.pc = interpreter_entry;
+    if (interpreted) {
+        ctx.hle_spurs_task = spurs_task_abi && taskset_ctx;
+        entry = spu_run_interpreter_entry;
+    }
     { extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
       _halted = spu_run_with_halt(entry, &ctx); }               /* run with halt pad   */
+    if (interpreted) {
+        fprintf(stderr, "[spu_workload] INTERPRETER_STOP ls_pc=0x%05X status=0x%X code=0x%X\n",
+                ctx.pc, ctx.status, ctx.stop_code);
+    }
     /* Raw-worker run summary (env SPU_WORKER_TRACE). A worker that produces no
      * outbound word leaves the PPU blocked in sys_event_queue_receive forever,
      * and the difference between "parked at its idle poll" and "fell over after
@@ -323,7 +353,20 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
     spu_coh_unregister(&ctx);
     spu_mfc_release(&ctx);   /* or its MFC slot leaks and later SPUs share one engine */
     if (local_store) memcpy(local_store, ctx.ls, SPU_LS_SIZE);  /* LS back out */
-    return 0;
+    return (interpreted || interpreter_entry) ? (int32_t)ctx.stop_code : 0;
+}
+
+static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
+                                             uint8_t* local_store,
+                                             uint32_t args_ea,
+                                             int image_id,
+                                             int spurs_task_abi,
+                                             const uint32_t* r3_override,
+                                             const spu_run_opts* opts)
+{
+    if (!entry) return -1;
+    return spu_run_job_abi(entry, local_store, args_ea, image_id, spurs_task_abi,
+                           r3_override, opts, 0);
 }
 
 static inline int32_t spu_run_lifted_job_img(spu_lifted_entry_fn entry,

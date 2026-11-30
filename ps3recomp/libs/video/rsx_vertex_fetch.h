@@ -68,6 +68,35 @@ float rsx_rd_half_be(const u8* p);  /* 2-byte IEEE half -> float  */
  */
 void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4]);
 
+/* Fetch all attributes to an aligned buffer of RSX_MAX_VERTEX_ATTRIBS float4
+ * slots. The result matches rsx_fetch_attrib for every slot. */
+void rsx_fetch_vertex(const rsx_state* st, u32 vi, void* out);
+
+/* Prepared addresses are valid for one FIFO batch. The main-memory mapping
+ * can be discontinuous at 1 MiB boundaries, so only cache the first page. */
+typedef struct {
+    u32 offset;
+    u32 first_page;
+    u32 page_ea;
+    u32 stride;
+    u32 frequency;
+    u8 slot, type, size;
+    u8 main_memory, modulo;
+} rsx_vertex_fetch_entry;
+
+typedef struct {
+    const rsx_state* state;
+    u32 local_base;
+    u32 constant_slots;
+    rsx_vertex_fetch_entry entries[RSX_MAX_VERTEX_ATTRIBS];
+    u8 count;
+} rsx_vertex_fetch_batch;
+
+void rsx_prepare_vertex_fetch(const rsx_state* st, u32 first_vertex, rsx_vertex_fetch_batch* batch);
+void rsx_prepare_vertex_fetch_masked(const rsx_state* st, u32 first_vertex, u32 mask,
+                                     rsx_vertex_fetch_batch* batch);
+void rsx_fetch_prepared_vertex(const rsx_vertex_fetch_batch* batch, u32 vi, void* out);
+
 #ifdef __cplusplus
 }
 #endif

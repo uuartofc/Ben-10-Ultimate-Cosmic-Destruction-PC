@@ -338,6 +338,13 @@ typedef struct {
      * waiting on the command queue never woke. */
     struct { uint32_t spup; uint32_t queue; } evt_bind[8];
     int                 evt_bind_n;
+    /* Inbound event bindings, distinct from SPU->PPU ports. */
+    struct { uint32_t number; sys_spu_queue_ref ref; } recv_bind[32];
+    sys_spu_queue_ref receiving;
+    int32_t             interp_stop_requested;
+    int                 bound_interp;
+    int                 bound_worker_started;
+    unsigned            events_received;
 } spu_thread_t;
 
 typedef struct {
@@ -359,6 +366,7 @@ typedef struct {
 
 static spu_group_t  s_spu_groups[MAX_SPU_GROUPS];
 static spu_thread_t s_spu_threads[MAX_SPU_THREADS];
+static SRWLOCK s_spu_port_lock = SRWLOCK_INIT;
 static uint32_t     s_spu_next_group_id  = 0x1000;
 static uint32_t     s_spu_next_thread_id = 0x2000;
 static int          s_spu_initialized    = 0;
@@ -754,6 +762,11 @@ static void* spu_fallback_thread_proc(void* arg)
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }  /* let SO reach the reporter */
 #endif
     spu_thread_t* t = (spu_thread_t*)arg;
+#ifdef _WIN32
+    const spu_group_t* group = spu_find_group(t->group_id);
+    if (group && t->bound_interp && strcmp(group->name, "FMOD") == 0)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
     int32_t rc = 0;
     if (t->fb_handler) {
         rc = t->fb_handler(t->tid, t->args_ea, t->args_size, t->fb_user);
@@ -819,6 +832,78 @@ static uint8_t* spu_thread_get_or_alloc_ls(spu_thread_t* t);   /* fwd (defined b
  * group_start can recognise it and run such workers synchronously. */
 extern int32_t spu_registry_fallback(uint32_t, uint32_t, uint32_t, void*);
 
+static int spu_receive_bound_event(spu_context* ctx)
+{
+    spu_thread_t* t = spu_find_thread(ctx->spu_id);
+    if (!t || __atomic_load_n(&t->interp_stop_requested, __ATOMIC_ACQUIRE)) return 0;
+
+    sys_event_t event;
+    uint32_t result = CELL_EINVAL;
+    if (spu_channel_has_data(&ctx->ch_out_mbox)) {
+        uint32_t number = spu_channel_read(&ctx->ch_out_mbox);
+        if (ctx->rcv_evt_n || spu_channel_has_data(&ctx->ch_in_mbox)) {
+            result = CELL_EBUSY;
+        } else {
+            sys_spu_queue_ref ref = {0};
+            AcquireSRWLockExclusive(&s_spu_port_lock);
+            for (unsigned i = 0; i < 32; ++i) {
+                if (t->recv_bind[i].ref.id && t->recv_bind[i].number == number) {
+                    ref = t->recv_bind[i].ref;
+                    break;
+                }
+            }
+            t->receiving = ref;
+            ReleaseSRWLockExclusive(&s_spu_port_lock);
+
+            result = sys_event_queue_receive_spu(ref, &event, &t->interp_stop_requested);
+
+            AcquireSRWLockExclusive(&s_spu_port_lock);
+            t->receiving = (sys_spu_queue_ref){0};
+            ReleaseSRWLockExclusive(&s_spu_port_lock);
+            if (__atomic_load_n(&t->interp_stop_requested, __ATOMIC_ACQUIRE)) return 0;
+            if (result == CELL_OK && ++t->events_received <= 8) {
+                fprintf(stderr, "[SPU-EVENT] recv tid=0x%X number=%u queue=%u pc=0x%05X count=%u\n",
+                        t->tid, number, ref.id, ctx->pc, t->events_received);
+            }
+        }
+    }
+    if (result == CELL_OK) {
+        ctx->rcv_evt[1] = (uint32_t)event.data1;
+        ctx->rcv_evt[2] = (uint32_t)event.data2;
+        ctx->rcv_evt[3] = (uint32_t)event.data3;
+    }
+    ctx->rcv_evt[0] = result;
+    ctx->rcv_evt_i = 0;
+    ctx->rcv_evt_n = result == CELL_OK ? 4 : 1;
+    return 1;
+}
+
+static void spu_cancel_bound_worker(spu_thread_t* t)
+{
+    __atomic_store_n(&t->interp_stop_requested, 1, __ATOMIC_RELEASE);
+    AcquireSRWLockShared(&s_spu_port_lock);
+    sys_spu_queue_ref ref = t->receiving;
+    ReleaseSRWLockShared(&s_spu_port_lock);
+    sys_event_queue_wake_spu(ref);
+}
+
+static void spu_join_bound_worker(spu_thread_t* t)
+{
+    if (!t->bound_worker_started) return;
+#ifdef _WIN32
+    WaitForSingleObject(t->host_thread, INFINITE);
+    CloseHandle(t->host_thread);
+    t->host_thread = NULL;
+    CloseHandle(t->finish_event);
+    t->finish_event = NULL;
+#else
+    pthread_join(t->host_thread, NULL);
+    pthread_mutex_destroy(&t->finish_event.mu);
+    pthread_cond_destroy(&t->finish_event.cv);
+#endif
+    t->bound_worker_started = 0;
+}
+
 static int32_t spu_interp_fallback(uint32_t tid, uint32_t args_ea,
                                    uint32_t args_size, void* user)
 {
@@ -835,9 +920,14 @@ static int32_t spu_interp_fallback(uint32_t tid, uint32_t args_ea,
     }
     fprintf(stderr, "[SPU-INTERP] tid=0x%X entry=0x%05X img=0x%08X args=0x%08X -> interpreting\n",
             tid, entry, t->img_ea, args_ea);
-    int32_t sc = spu_run_interp_job(ls, entry, t->args, -1,  /* pure interp: no fast-path rejoin */
-                                    t->tid, t->group_id, 0); /* identify for mbox->event delivery */
-    { extern uint32_t g_spu_interp_last_pc; extern uint64_t g_spu_interp_steps;
+    extern int cellAudioDmaPut(uint32_t, void*, const void*, uint32_t);
+    const spu_group_t* group = spu_find_group(t->group_id);
+    const char* stream = getenv("BEN10_AUDIO_DMA_FIFO");
+    const int stream_audio = stream && *stream == '1' && group && t->bound_interp && !strcmp(group->name, "FMOD");
+    int32_t sc = spu_run_interp_thread(ls, entry, t->args, -1,
+        t->tid, t->group_id, 0, t->bound_interp ? spu_receive_bound_event : NULL,
+        t->bound_interp ? &t->interp_stop_requested : NULL, stream_audio ? cellAudioDmaPut : NULL);
+    { extern _Thread_local uint32_t g_spu_interp_last_pc; extern _Thread_local uint64_t g_spu_interp_steps;
       fprintf(stderr, "[SPU-INTERP] tid=0x%X done (stop=0x%X, %llu insns, last pc=0x%05X)\n",
               tid, sc, (unsigned long long)g_spu_interp_steps, g_spu_interp_last_pc); }
     return sc;
@@ -866,7 +956,7 @@ int spu_dispatch_frame_by_queue(uint32_t comp_queue, uint32_t work_ea)
     }
     for (uint32_t i = 0; i < MAX_SPU_THREADS; i++) {
         spu_thread_t* t = &s_spu_threads[i];
-        if (!t->in_use || t->connected_queue != comp_queue || !t->img_ea) continue;
+        if (!t->in_use || t->bound_interp || t->connected_queue != comp_queue || !t->img_ea) continue;
         uint8_t* ls = spu_thread_get_or_alloc_ls(t);
         if (!ls) return 0;
         uint32_t entry = spu_load_image_to_ls(t->img_ea, ls);
@@ -916,13 +1006,13 @@ int spu_dispatch_frame_by_queue(uint32_t comp_queue, uint32_t work_ea)
                                          getenv("RD_SPU_FRAME_MBOX") ? work_ea : 0u);
         { static int _sp = -1; if (_sp < 0) _sp = getenv("SPU_SPEED") ? 1 : 0;
           if (_sp) { QueryPerformanceCounter(&_t1); QueryPerformanceFrequency(&_fq);
-              extern uint64_t g_spu_interp_steps;
+              extern _Thread_local uint64_t g_spu_interp_steps;
               double sec = (double)(_t1.QuadPart - _t0.QuadPart) / (double)_fq.QuadPart;
               static int _n = 0; if (PS3_LOG_FIRST(_n, 20))
                   fprintf(stderr, "[spu-speed] tid=0x%X %llu insns in %.3f s = %.1f M/s%c",
                           t->tid, (unsigned long long)g_spu_interp_steps, sec,
                           sec > 0 ? g_spu_interp_steps / sec / 1e6 : 0.0, 10); } }
-        { extern uint32_t g_spu_interp_last_pc; extern uint64_t g_spu_interp_steps;
+        { extern _Thread_local uint32_t g_spu_interp_last_pc; extern _Thread_local uint64_t g_spu_interp_steps;
           fprintf(stderr, "[SPU-FRAME] tid=0x%X done (stop=0x%X, %llu insns, last pc=0x%05X)\n",
                   t->tid, frc, (unsigned long long)g_spu_interp_steps, g_spu_interp_last_pc); }
         return 1;
@@ -962,6 +1052,15 @@ static int64_t sys_spu_thread_group_start_handler(ppu_context* ctx)
     uint32_t id = (uint32_t)ctx->gpr[3];
     spu_group_t* g = spu_find_group(id);
     if (!g) { ctx->gpr[3] = (uint64_t)(int64_t)-1; return -1; }
+    if (g->state == SPU_GROUP_STATE_RUNNING) {
+        for (uint32_t i = 0; i < g->num_threads && i < 8; ++i) {
+            uint32_t idx = g->thread_indices[i];
+            if (idx < MAX_SPU_THREADS && s_spu_threads[idx].bound_worker_started) {
+                ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)CELL_ESTAT;
+                return (int32_t)CELL_ESTAT;
+            }
+        }
+    }
     g->state = SPU_GROUP_STATE_RUNNING;
     /* This run has produced no cause yet. group_join now preserves a cause a
      * thread reported, so a group id started a second time has to begin with a
@@ -1137,6 +1236,20 @@ static int64_t sys_spu_thread_group_start_handler(ppu_context* ctx)
             instant++; nofb++;
             continue;
         }
+        spu_join_bound_worker(t);
+        t->bound_interp = 0;
+        if (fb == spu_interp_fallback) {
+            AcquireSRWLockShared(&s_spu_port_lock);
+            for (unsigned i = 0; i < 32; ++i) {
+                if (t->recv_bind[i].ref.id) {
+                    t->bound_interp = 1;
+                    break;
+                }
+            }
+            ReleaseSRWLockShared(&s_spu_port_lock);
+        }
+        __atomic_store_n(&t->interp_stop_requested, 0, __ATOMIC_RELEASE);
+        t->events_received = 0;
         t->fb_handler = fb;
         t->fb_user    = user;
         t->running    = 1;
@@ -1155,7 +1268,7 @@ static int64_t sys_spu_thread_group_start_handler(ppu_context* ctx)
          * group_start run and a write_spu_mb re-run competed for the same
          * mailbox word: one run consumed it, the other polled an empty box and
          * parked, and which got it varied run to run. */
-        if (fb == spu_interp_fallback && !getenv("RD_SPU_INTERP_ASYNC")) {
+        if (fb == spu_interp_fallback && !t->bound_interp && !getenv("RD_SPU_INTERP_ASYNC")) {
             t->exit_status = fb(t->tid, t->args_ea, t->args_size, user);
             t->running = 0;
             instant++;
@@ -1176,6 +1289,7 @@ static int64_t sys_spu_thread_group_start_handler(ppu_context* ctx)
         t->finish_event.done = 0;
         spu_spawn_host_thread(&t->host_thread, spu_fallback_thread_proc, t);
 #endif
+        if (t->bound_interp) t->bound_worker_started = 1;
         /* Start handshake for a persistent worker: do not let group_start
          * return until the worker has published its live context.
          *
@@ -1265,7 +1379,7 @@ static int64_t sys_spu_thread_group_join_handler(ppu_context* ctx)
 #ifdef _WIN32
                 if (t->finish_event)
                     WaitForSingleObject(t->finish_event, INFINITE);
-                if (t->host_thread) {
+                if (t->host_thread && !t->bound_worker_started) {
                     CloseHandle(t->host_thread);
                     t->host_thread = NULL;
                 }
@@ -1274,9 +1388,11 @@ static int64_t sys_spu_thread_group_join_handler(ppu_context* ctx)
                 while (!t->finish_event.done)
                     pthread_cond_wait(&t->finish_event.cv, &t->finish_event.mu);
                 pthread_mutex_unlock(&t->finish_event.mu);
-                pthread_join(t->host_thread, NULL);
-                pthread_mutex_destroy(&t->finish_event.mu);
-                pthread_cond_destroy(&t->finish_event.cv);
+                if (!t->bound_worker_started) {
+                    pthread_join(t->host_thread, NULL);
+                    pthread_mutex_destroy(&t->finish_event.mu);
+                    pthread_cond_destroy(&t->finish_event.cv);
+                }
 #endif
             }
             if (t->exit_status < worst) worst = t->exit_status;
@@ -1339,6 +1455,10 @@ static int64_t sys_spu_thread_group_destroy_handler(ppu_context* ctx)
             uint32_t idx = g->thread_indices[i];
             if (idx < MAX_SPU_THREADS) {
                 spu_thread_t* t = &s_spu_threads[idx];
+                if (t->bound_worker_started) {
+                    spu_cancel_bound_worker(t);
+                    spu_join_bound_worker(t);
+                }
                 if (t->local_store) {
                     free(t->local_store);
                     t->local_store = NULL;
@@ -1368,6 +1488,11 @@ static int64_t sys_spu_thread_group_terminate_handler(ppu_context* ctx)
     int32_t  status = (int32_t)ctx->gpr[4];
     spu_group_t* g = spu_find_group(id);
     if (g) {
+        for (uint32_t i = 0; i < g->num_threads && i < 8; ++i) {
+            uint32_t idx = g->thread_indices[i];
+            if (idx < MAX_SPU_THREADS && s_spu_threads[idx].bound_worker_started)
+                spu_cancel_bound_worker(&s_spu_threads[idx]);
+        }
         g->state = SPU_GROUP_STATE_STOPPED;
         g->cause = SPU_GROUP_CAUSE_TERMINATED;
         g->exit_status = status;
@@ -1598,7 +1723,6 @@ static int64_t sys_spu_thread_group_connect_event_handler(ppu_context* ctx)
 }
 
 /* User-event ports are independent of group lifecycle event connections. */
-static SRWLOCK s_spu_port_lock = SRWLOCK_INIT;
 /* Signalled (with s_spu_port_lock held) whenever a port gets bound, per thread or per group. */
 static CONDITION_VARIABLE s_spu_port_bound = CONDITION_VARIABLE_INIT;
 /* How long an SPU's user event waits for its port to be bound before it is answered with ENOTCONN. */
@@ -2435,6 +2559,64 @@ static int64_t sys_spu_thread_stub(ppu_context* ctx)
     return 0;
 }
 
+static int64_t sys_spu_thread_bind_queue_handler(ppu_context* ctx)
+{
+    uint32_t tid = (uint32_t)ctx->gpr[3];
+    uint32_t id = (uint32_t)ctx->gpr[4];
+    uint32_t number = (uint32_t)ctx->gpr[5];
+    spu_thread_t* t = spu_find_thread(tid);
+    sys_spu_queue_ref ref;
+    uint32_t result = t ? sys_event_queue_spu_ref(id, &ref) : CELL_ESRCH;
+    if (result == CELL_OK) {
+        int free_slot = -1;
+        AcquireSRWLockExclusive(&s_spu_port_lock);
+        for (unsigned i = 0; i < 32; ++i) {
+            sys_spu_queue_ref existing = t->recv_bind[i].ref;
+            if (!existing.id) {
+                if (free_slot < 0) free_slot = (int)i;
+            } else if (t->recv_bind[i].number == number ||
+                       (existing.id == id && existing.generation == ref.generation)) {
+                result = CELL_EBUSY;
+                break;
+            }
+        }
+        if (result == CELL_OK) {
+            if (free_slot >= 0) {
+                t->recv_bind[free_slot].number = number;
+                t->recv_bind[free_slot].ref = ref;
+            } else {
+                result = CELL_EAGAIN;
+            }
+        }
+        ReleaseSRWLockExclusive(&s_spu_port_lock);
+    }
+    fprintf(stderr, "[SPU-EVENT] bind tid=0x%X number=%u queue=%u rc=0x%X\n",
+            tid, number, id, result);
+    ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)result;
+    return (int32_t)result;
+}
+
+static int64_t sys_spu_thread_unbind_queue_handler(ppu_context* ctx)
+{
+    uint32_t tid = (uint32_t)ctx->gpr[3];
+    uint32_t number = (uint32_t)ctx->gpr[4];
+    spu_thread_t* t = spu_find_thread(tid);
+    uint32_t result = CELL_ESRCH;
+    if (t) {
+        AcquireSRWLockExclusive(&s_spu_port_lock);
+        for (unsigned i = 0; i < 32; ++i) {
+            if (t->recv_bind[i].ref.id && t->recv_bind[i].number == number) {
+                t->recv_bind[i].ref = (sys_spu_queue_ref){0};
+                result = CELL_OK;
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&s_spu_port_lock);
+    }
+    ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)result;
+    return (int32_t)result;
+}
+
 
 
 /* sys_usbd_receive_event (540) -- a BLOCKING receive, not a poll.
@@ -2576,8 +2758,8 @@ void lv2_register_all_syscalls(lv2_syscall_table* tbl)
     lv2_syscall_register(tbl, SYS_SPU_THREAD_SET_SPU_CFG,    sys_spu_thread_set_spu_cfg_handler);
     lv2_syscall_register(tbl, SYS_SPU_THREAD_GET_SPU_CFG,    sys_spu_thread_get_spu_cfg_handler);
     lv2_syscall_register(tbl, SYS_SPU_THREAD_WRITE_SPU_MB,  sys_spu_thread_write_spu_mb_handler);
-    lv2_syscall_register(tbl, SYS_SPU_THREAD_BIND_QUEUE,      sys_spu_thread_stub);
-    lv2_syscall_register(tbl, SYS_SPU_THREAD_UNBIND_QUEUE,    sys_spu_thread_stub);
+    lv2_syscall_register(tbl, SYS_SPU_THREAD_BIND_QUEUE,      sys_spu_thread_bind_queue_handler);
+    lv2_syscall_register(tbl, SYS_SPU_THREAD_UNBIND_QUEUE,    sys_spu_thread_unbind_queue_handler);
     lv2_syscall_register(tbl, SYS_SPU_THREAD_GROUP_CONNECT_EVENT_ALL_THREADS, sys_spu_thread_group_connect_event_all_threads_handler);
 }
 

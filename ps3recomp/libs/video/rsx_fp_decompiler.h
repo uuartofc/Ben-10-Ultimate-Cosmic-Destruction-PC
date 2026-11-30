@@ -69,6 +69,7 @@ extern unsigned long long g_rsx_fp_nonfinite_constants;
  *          control word is available (standalone tests) to fall back to the
  *          legacy "whichever of r0/h0 was written" heuristic. */
 #define RSX_FP_CTRL_AUTO 0xFFFFFFFFu
+#define RSX_FP_CTRL_DEPTH_EXPORT 0xEu
 int rsx_fp_decompile(const u8* ucode, u32 max_bytes, u32 ctrl, char* out, u32 out_size);
 
 /* Apply the NV4097 fixed-function alpha test to an already-decompiled pixel
@@ -87,7 +88,8 @@ float rsx_fp_alpha_ref(u32 raw, u32 surface_color_format);
 
 /* Scale texel-space (RSX_TEX_FMT_UNNORM) coordinates into HLSL's 0..1 range.
  * unnorm_mask selects the units; dim[u] gives that unit's {width, height};
- * cube units are skipped. Returns the number of Sample sites patched, or -1 if
+ * cube and volume units are skipped. Both derivatives of a SampleGrad site
+ * receive the same scaling. Returns the number of sites patched, or -1 if
  * the buffer would overflow. A no-op when unnorm_mask is 0. */
 int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
                               const u32 dim[][2], u32 cube_mask);
@@ -147,6 +149,11 @@ int rsx_fp_decompile_buffered_shadow_ex(
 int rsx_fp_collect_constants(
     const u8* ucode, u32 max_bytes, rsx_fp_constant_block* out);
 
+/* Copy constants directly into a caller-owned buffer of float4 bit patterns.
+ * Returns the number written, or -1 if truncated or over capacity. */
+int rsx_fp_copy_constants(
+    const u8* ucode, u32 max_bytes, u32 (*values)[4], u32 capacity);
+
 /* Canonical structural fragment-program hash. Instruction bytes and their
  * order are hashed; inline CONST payload bytes are skipped. Returns zero for
  * malformed input. */
@@ -192,6 +199,12 @@ int rsx_fp_apply_srgb_output(char* hlsl, u32 capacity);
  * Old entry points pass NULL and preserve their source byte for byte. */
 u32 rsx_fp_texture_gamma_units(const u8* ucode, u32 max_bytes,
                                 const u8 gamma_masks[16]);
+/* Return sampled units and, when requested, units whose ordinary fetches can
+ * use gamma without changing expanded or unsupported BEM fetches. */
+u32 rsx_fp_texture_reads(const u8* ucode, u32 max_bytes, u32* gamma_units);
+int rsx_fp_decompile_color_ex(
+    const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
+    const u8 gamma_masks[16], char* out, u32 out_size);
 int rsx_fp_decompile_buffered_color_ex(
     const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
     const u8 gamma_masks[16], char* out, u32 out_size, u32* out_constant_count);

@@ -17,6 +17,7 @@
 
 #include "spu_context.h"
 #include "../../include/ps3emu/log_first.h"
+#include "../../include/ps3emu/ps3_bink_trace.h"
 #include "spu_coherency.h"
 #include <stdint.h>
 #include <string.h>
@@ -681,14 +682,16 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
             }
             if (span_reserved) {
                 spu_lockline_lock();
-                memcpy(ea_ptr, ls_ptr, size);
+                if (!spu->audio_dma_put || !spu->audio_dma_put((uint32_t)ea, ea_ptr, ls_ptr, size))
+                    memcpy(ea_ptr, ls_ptr, size);
                 for (uint32_t a = a0; ; a += 128u) {
                     if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
                     if (a == a1) break;
                 }
                 spu_lockline_unlock();
             } else {
-                memcpy(ea_ptr, ls_ptr, size);
+                if (!spu->audio_dma_put || !spu->audio_dma_put((uint32_t)ea, ea_ptr, ls_ptr, size))
+                    memcpy(ea_ptr, ls_ptr, size);
                 for (uint32_t a = a0; ; a += 128u) {
                     if (spu_coh_is_reserved(a)) {
                         spu_lockline_lock();
@@ -708,6 +711,8 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
          * find the pushbuffer; NULL for every title that does not. */
         { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
           if (g_spu_put_hook) g_spu_put_hook((uint32_t)ea, size); }
+        ps3_bink_trace_put((uint32_t)ea, size, ls_ptr, spu->pc & SPU_LS_MASK,
+                           spu->gpr[0]._u32[0] & SPU_LS_MASK, cmd, spu->mfc_tag & 31u);
         /* Bink sync-area watch (armed by the PPU barrier probe): log SPU PUTs
          * that touch the per-SPU lane counters. */
         { extern uint32_t g_barrier_sync_watch;

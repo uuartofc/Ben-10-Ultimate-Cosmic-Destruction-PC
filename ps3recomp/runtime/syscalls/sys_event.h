@@ -45,6 +45,11 @@ typedef struct sys_event_t {
 #define SYS_PPU_QUEUE   1
 #define SYS_SPU_QUEUE   2
 
+typedef struct sys_spu_queue_ref {
+    uint32_t id;
+    uint32_t generation;
+} sys_spu_queue_ref;
+
 typedef struct sys_event_queue_info {
     int      active;
     uint32_t protocol;
@@ -64,6 +69,8 @@ typedef struct sys_event_queue_info {
      * and return CELL_ECANCELED instead of waiting for an event that can never
      * arrive; later receives fail the same way rather than re-blocking. */
     int          cancelled;
+    uint32_t     generation;
+    unsigned     spu_waiters;
 
 #ifdef _WIN32
     CRITICAL_SECTION lock;
@@ -76,6 +83,11 @@ typedef struct sys_event_queue_info {
 } sys_event_queue_info;
 
 extern sys_event_queue_info g_sys_event_queues[SYS_EVENT_QUEUE_MAX];
+
+uint32_t sys_event_queue_spu_ref(uint32_t id, sys_spu_queue_ref* ref);
+uint32_t sys_event_queue_receive_spu(sys_spu_queue_ref ref, sys_event_t* evt,
+                                     const int32_t* stop_requested);
+void sys_event_queue_wake_spu(sys_spu_queue_ref ref);
 
 /* ---------------------------------------------------------------------------
  * Event Ports

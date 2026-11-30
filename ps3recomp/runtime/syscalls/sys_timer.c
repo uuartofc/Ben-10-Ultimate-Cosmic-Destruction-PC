@@ -13,6 +13,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include "ps3emu/log_first.h"
+#include "ps3emu/ps3_bink_trace.h"
+#include "../ppu/ppu_memory.h"
 
 /* ---------------------------------------------------------------------------
  * Globals
@@ -112,6 +114,34 @@ static void write_be64(uint32_t addr, uint64_t val)
 int64_t sys_timer_usleep(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
+    /* BLUS30663's Bink queue wait keeps the queue base and lane in r25/r26
+     * across both 400 us syscall sites. The guest already read both words
+     * before entering the polling loop. */
+    if (ctx->lr == 0x006C9EF4u && usec == 400 && ps3_bink_trace_enabled()) {
+        const uint64_t base = ctx->gpr[25];
+        const uint64_t lane = ctx->gpr[26];
+        if (base >= 0x10000u && !(base & 3u) && base <= UINT32_MAX - 0x2000u && lane < 32u) {
+            const uint32_t completion = (uint32_t)(base + 0x100u + lane * 0x100u);
+            const uint32_t cursor = (uint32_t)(base + 0x680u + lane * 4u);
+            const uint64_t addresses = (uint64_t)cursor << 32 | completion;
+            __atomic_store_n(&g_ps3_bink_watch.addresses, addresses, __ATOMIC_RELEASE);
+            const uint32_t observed = vm_read32(completion);
+            const uint32_t consumed = vm_read32(cursor);
+            const uint64_t values = (uint64_t)consumed << 32 | observed;
+            static _Thread_local uint64_t previous_addresses, previous_values;
+            if (addresses != previous_addresses || values != previous_values) {
+                previous_addresses = addresses;
+                previous_values = values;
+                const uint32_t seq = ps3_bink_trace_next();
+                if (seq <= 8192)
+                    fprintf(stderr, "[bink-progress] seq=%u tick_us=%llu event=ppu_poll host_tid=%u "
+                        "cia=0x%08X wait_fn=0x006E1038 lr=0x006C9EF4 lane=%u completion_ea=0x%08X completion=%u "
+                        "cursor_ea=0x%08X cursor=%u\n", seq,
+                        (unsigned long long)(ps3_ft_now() / 1000u), ps3_bink_trace_host_thread(),
+                        (uint32_t)ctx->cia, (unsigned)lane, completion, observed, cursor, consumed);
+            }
+        }
+    }
     { extern unsigned long long ps3_qpc_us(void);
       static int n=0; if (PS3_LOG_FIRST(n, 60))
         fprintf(stderr, "[WAIT] t=%lluus timer_usleep(%llu us) lr=0x%08llX cia=0x%08llX\n", ps3_qpc_us(),
@@ -218,6 +248,27 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         ppu_log_host_chain("usleep1ms"); } }
 
 #ifdef _WIN32
+    if (usec == 400 && ctx->lr == 0x006C9EF4u) {
+        static _Thread_local int enabled = -1;
+        if (enabled < 0) {
+            const char* setting = getenv("BEN10_BINK_HIRES_WAIT");
+            enabled = setting && setting[0] == '1' && setting[1] == '\0';
+        }
+        if (enabled) {
+            /* Block this PPU poll so the SPU can run during the 400 us wait. */
+            HANDLE timer = CreateWaitableTimerExW(NULL, NULL,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
+            if (timer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -4000;
+                const BOOL armed = SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+                const DWORD result = armed ? WaitForSingleObject(timer, INFINITE) : WAIT_FAILED;
+                CloseHandle(timer);
+                if (result == WAIT_OBJECT_0)
+                    return CELL_OK;
+            }
+        }
+    }
     /* Use high-resolution sleep via waitable timer for better precision */
     if (usec >= 1000) {
         HANDLE timer = CreateWaitableTimerW(NULL, TRUE, NULL);

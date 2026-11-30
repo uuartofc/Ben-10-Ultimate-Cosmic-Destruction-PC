@@ -96,8 +96,8 @@ void rsx_texture_layout_pitched(u32 rsx_fmt, u32 w, u32 h, u32 pitch,
     }
 
     if (out->compressed) {
-        /* Compressed data is stored as linear rows of 4x4 blocks, and is never
-         * Morton-swizzled on RSX. */
+        /* 2D DXT data uses rows of 4x4 blocks. Linear textures can pad those
+         * rows in guest memory just like they can pad uncompressed rows. */
         out->bytes_per_texel = 0;
         out->swizzled = 0;
         out->row_bytes = ((w + 3u) / 4u) * out->block_bytes;
@@ -112,15 +112,13 @@ void rsx_texture_layout_pitched(u32 rsx_fmt, u32 w, u32 h, u32 pitch,
                          (w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u;
         out->bytes_per_texel = src_bpp;
         out->row_bytes = w * src_bpp;
-        /* A swizzled image has no rows to space out, so the pitch register
-         * only applies to a linear one. */
-        if (pitch > out->row_bytes && (rsx_fmt & 0x20u))
-            out->row_bytes = pitch;
         out->rows      = h;
         out->dst_bytes_per_texel = dst_bpp;
         out->dst_row_bytes       = w * dst_bpp;
     }
 
+    if ((rsx_fmt & 0x20u) && pitch > out->row_bytes)
+        out->row_bytes = pitch;
     out->face_bytes = out->row_bytes * out->rows;
 }
 
@@ -131,13 +129,17 @@ u32 rsx_texture_mip_chain(u32 rsx_fmt, u32 w, u32 h, u32 levels, u32 pitch,
     if (levels == 0) levels = 1;
     if (levels > RSX_MAX_TEXTURE_LEVELS) levels = RSX_MAX_TEXTURE_LEVELS;
 
+    rsx_tex_layout base;
+    rsx_texture_layout_pitched(rsx_fmt, w, h, pitch, &base);
+    /* Once a linear pitch is valid at level zero, the smaller levels use
+     * the same stride. Preserve packed storage when no pitch was supplied. */
+    const u32 mip_pitch = (rsx_fmt & 0x20u) && pitch == base.row_bytes ? pitch : 0;
     u32 mw = w, mh = h, off = 0, n = 0;
     while (n < levels) {
         rsx_tex_level* lv = &out[n];
         lv->w = mw; lv->h = mh; lv->offset = off;
-        /* Only level 0 has a pitch register; the rest are packed at their own
-         * width, as the live draw engine's texture_source_span walks them. */
-        rsx_texture_layout_pitched(rsx_fmt, mw, mh, n == 0 ? pitch : 0, &lv->tl);
+        if (n == 0) lv->tl = base;
+        else rsx_texture_layout_pitched(rsx_fmt, mw, mh, mip_pitch, &lv->tl);
         off += lv->tl.face_bytes;
         n++;
         if (mw == 1 && mh == 1) break;   /* no level below 1x1 */
@@ -154,7 +156,7 @@ u32 rsx_texture_cube_face_stride(u32 rsx_fmt, u32 w, u32 h, u32 levels,
     const u32 n = rsx_texture_mip_chain(rsx_fmt, w, h, levels, pitch, lv);
     if (!n) return 0;
     const u32 total = lv[n - 1].offset + lv[n - 1].tl.face_bytes;
-    return (total + 127u) & ~127u;
+    return (rsx_fmt & 0x20u) ? total : (total + 127u) & ~127u;
 }
 
 int rsx_texture_argb_is_rgba(void)
@@ -281,7 +283,7 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
          * rather than converted -- only the row stride changes. */
         for (u32 y = 0; y < tl->rows; y++)
             memcpy(d + (size_t)y * dst_pitch,
-                   src + (size_t)y * tl->row_bytes, tl->row_bytes);
+                   src + (size_t)y * tl->row_bytes, tl->dst_row_bytes);
         return;
     }
 

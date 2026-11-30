@@ -2,7 +2,7 @@
  * ps3recomp - PPU <-> SPU lock-line coherence
  *
  * See spu_coherency.h for what this is for. The state here is deliberately
- * plain: a bit per 128-byte line, a small table of the SPU contexts that have
+ * small: a bit per 128-byte line, a table of the SPU contexts that have
  * ever reserved one, and the lock-line spinlock. Everything that WRITES it runs
  * with the lock-line lock held (the SPU's GETLLAR, the PPU's coherent store),
  * so the read-modify-write on a shared bitmap byte is serialized. Only
@@ -69,18 +69,14 @@ void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_
  * line outside a hardcoded window would be silently non-coherent, which is the
  * failure this whole file exists to remove.
  * ===========================================================================*/
-#define SPU_COH_LINE_SHIFT  7                                  /* 128-byte lines */
-#define SPU_COH_LINES       (1u << (32 - SPU_COH_LINE_SHIFT))   /* 2^25 lines */
-#define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
-
-static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
+unsigned char g_spu_coh_bitmap[SPU_COH_BITMAP_SIZE];
 
 /* Zero until the first GETLLAR anywhere. Keeps the PPU fast path off the
  * bitmap entirely for a title that runs no SPU code, and keeps every existing
  * test that stores through vm_write* paying one compare against a hot global.
  * Written once, under the lock; read unlocked, where a stale zero costs at most
  * one missed event on the very first reservation of the run. */
-static int s_coh_armed;
+int g_spu_coh_armed;
 
 /* Every live virtual context may retain a reservation between scheduling
  * quanta; physical SPU count is not a bound on this set. All access is under
@@ -95,9 +91,13 @@ unsigned long g_spu_lr_raise = 0;
 
 void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 {
-    uint32_t line = ea >> SPU_COH_LINE_SHIFT;
-    s_coh_bitmap[line >> 3] |= (unsigned char)(1u << (line & 7));
-    s_coh_armed = 1;
+    const uint32_t line = ea >> SPU_COH_LINE_SHIFT;
+    unsigned char* bits = &g_spu_coh_bitmap[line >> 3];
+    const unsigned char before = __atomic_load_n(bits, __ATOMIC_RELAXED);
+    const unsigned char after = (unsigned char)(before | (1u << (line & 7u)));
+    if (before != after) __atomic_store_n(bits, after, __ATOMIC_RELAXED);
+    if (!__atomic_load_n(&g_spu_coh_armed, __ATOMIC_RELAXED))
+        __atomic_store_n(&g_spu_coh_armed, 1, __ATOMIC_RELEASE);
 
     if (!ctx) return;
     for (spu_coh_entry* entry = s_coh_ctxs; entry; entry = entry->next)
@@ -170,9 +170,7 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
 
 int spu_coh_is_reserved(uint32_t addr)
 {
-    if (!s_coh_armed) return 0;
-    uint32_t line = addr >> SPU_COH_LINE_SHIFT;
-    return (s_coh_bitmap[line >> 3] >> (line & 7)) & 1u;
+    return spu_coh_is_reserved_inline(addr);
 }
 
 /* A DMA PUT is issued BY an SPU, and hardware does not take that SPU's own

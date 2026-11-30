@@ -144,6 +144,12 @@ int spu_workload_dispatch_task_async(const uint8_t* image, uint32_t image_size,
                                      uint32_t args_ea, uint32_t taskset_ea,
                                      uint32_t taskid);
 
+/* Register an image whose async SPURS task runs in the interpreter. */
+void spu_workload_register_interpreted_async(uint64_t fingerprint, const char* name);
+/* Register a lifted entry that needs the same prepared SPURS task context. */
+void spu_workload_register_task_async(uint64_t fingerprint, spu_lifted_entry_fn fn,
+                                      int image_id, const char* name);
+
 /* Number of currently registered lifted SPU binaries (diagnostics/tests). */
 unsigned spu_workload_count(void);
 

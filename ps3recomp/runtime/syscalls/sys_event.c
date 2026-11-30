@@ -25,6 +25,7 @@ sys_event_port_info  g_sys_event_ports[SYS_EVENT_PORT_MAX];
 sys_event_flag_info  g_sys_event_flags[SYS_EVENT_FLAG_MAX];
 
 /* Table lock for allocation */
+static uint32_t s_event_queue_generation;
 #ifdef _WIN32
 static CRITICAL_SECTION s_evt_table_lock;
 static int              s_evt_table_lock_init = 0;
@@ -204,6 +205,7 @@ int64_t sys_event_queue_create(ppu_context* ctx)
     pthread_cond_init(&q->not_empty, NULL);
 #endif
 
+    q->generation = ++s_event_queue_generation;
     uint32_t queue_id = (uint32_t)(slot + 1);
     if (id_out_addr != 0) {
         write_be32(id_out_addr, queue_id);
@@ -228,6 +230,36 @@ int64_t sys_event_queue_destroy(ppu_context* ctx)
         return getenv("YDKJ_EVT_LENIENT") ? CELL_OK : (int64_t)(int32_t)CELL_ESRCH;  /* idempotent teardown */
     }
 
+    /* A forced destroy wakes SPU receivers and gives them time to detach
+     * before the queue's lock and slot are reused. */
+    if (q->type == SYS_SPU_QUEUE) {
+#ifdef _WIN32
+        EnterCriticalSection(&q->lock);
+#else
+        pthread_mutex_lock(&q->lock);
+#endif
+        if (q->spu_waiters && LV2_ARG_U32(ctx, 1) != 1) {
+#ifdef _WIN32
+            LeaveCriticalSection(&q->lock);
+#else
+            pthread_mutex_unlock(&q->lock);
+#endif
+            evt_table_unlock();
+            return (int64_t)(int32_t)CELL_EBUSY;
+        }
+        q->cancelled = 1;
+#ifdef _WIN32
+        WakeAllConditionVariable(&q->not_empty);
+        while (q->spu_waiters)
+            SleepConditionVariableCS(&q->not_empty, &q->lock, INFINITE);
+        LeaveCriticalSection(&q->lock);
+#else
+        pthread_cond_broadcast(&q->not_empty);
+        while (q->spu_waiters)
+            pthread_cond_wait(&q->not_empty, &q->lock);
+        pthread_mutex_unlock(&q->lock);
+#endif
+    }
 #ifdef _WIN32
     DeleteCriticalSection(&q->lock);
 #else
@@ -238,6 +270,84 @@ int64_t sys_event_queue_destroy(ppu_context* ctx)
     q->active = 0;
     evt_table_unlock();
     return CELL_OK;
+}
+
+uint32_t sys_event_queue_spu_ref(uint32_t id, sys_spu_queue_ref* ref)
+{
+    if (id == 0 || id > SYS_EVENT_QUEUE_MAX) return CELL_ESRCH;
+    evt_table_lock();
+    sys_event_queue_info* q = &g_sys_event_queues[id - 1];
+    uint32_t result = !q->active ? CELL_ESRCH : CELL_EINVAL;
+    if (q->active && q->type == SYS_SPU_QUEUE) {
+        *ref = (sys_spu_queue_ref){id, q->generation};
+        result = CELL_OK;
+    }
+    evt_table_unlock();
+    return result;
+}
+
+/* Pin the queue lock under the table lock so a recycled id cannot deliver
+ * an event from a different queue. The caller releases the queue lock. */
+static sys_event_queue_info* lock_spu_queue(sys_spu_queue_ref ref)
+{
+    if (ref.id == 0 || ref.id > SYS_EVENT_QUEUE_MAX) return NULL;
+    evt_table_lock();
+    sys_event_queue_info* q = &g_sys_event_queues[ref.id - 1];
+    if (q->active && q->type == SYS_SPU_QUEUE && q->generation == ref.generation) {
+#ifdef _WIN32
+        EnterCriticalSection(&q->lock);
+#else
+        pthread_mutex_lock(&q->lock);
+#endif
+    } else {
+        q = NULL;
+    }
+    evt_table_unlock();
+    return q;
+}
+
+uint32_t sys_event_queue_receive_spu(sys_spu_queue_ref ref, sys_event_t* evt,
+                                     const int32_t* stop_requested)
+{
+    sys_event_queue_info* q = lock_spu_queue(ref);
+    if (!q) return CELL_EINVAL;
+    ++q->spu_waiters;
+    while (!q->count && !q->cancelled && !__atomic_load_n(stop_requested, __ATOMIC_ACQUIRE)) {
+#ifdef _WIN32
+        SleepConditionVariableCS(&q->not_empty, &q->lock, INFINITE);
+#else
+        pthread_cond_wait(&q->not_empty, &q->lock);
+#endif
+    }
+    uint32_t result = CELL_ECANCELED;
+    if (q->count && !q->cancelled && !__atomic_load_n(stop_requested, __ATOMIC_ACQUIRE)) {
+        *evt = q->buffer[q->head];
+        q->head = (q->head + 1) % q->capacity;
+        --q->count;
+        result = CELL_OK;
+    }
+    --q->spu_waiters;
+#ifdef _WIN32
+    if (q->cancelled) WakeAllConditionVariable(&q->not_empty);
+    LeaveCriticalSection(&q->lock);
+#else
+    if (q->cancelled) pthread_cond_broadcast(&q->not_empty);
+    pthread_mutex_unlock(&q->lock);
+#endif
+    return result;
+}
+
+void sys_event_queue_wake_spu(sys_spu_queue_ref ref)
+{
+    sys_event_queue_info* q = lock_spu_queue(ref);
+    if (!q) return;
+#ifdef _WIN32
+    WakeAllConditionVariable(&q->not_empty);
+    LeaveCriticalSection(&q->lock);
+#else
+    pthread_cond_broadcast(&q->not_empty);
+    pthread_mutex_unlock(&q->lock);
+#endif
 }
 
 /* ---------------------------------------------------------------------------

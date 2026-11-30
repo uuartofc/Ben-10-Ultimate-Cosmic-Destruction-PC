@@ -275,6 +275,7 @@ s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId);
 
 /* NID: 0x1BFAB6EE */
 CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index);
+int cellGcmOffsetIsDisplay(u32 offset);
 
 /* NID: 0x8BADE8BE */
 u32 cellGcmGetCurrentDisplayBufferId(void);

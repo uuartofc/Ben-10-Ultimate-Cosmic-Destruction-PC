@@ -185,12 +185,21 @@ extern "C" {
 #define NV4097_SET_DEPTH_FUNC                   0x00000A6C
 #define NV4097_SET_DEPTH_MASK                   0x00000A70
 #define NV4097_SET_STENCIL_TEST_ENABLE          0x00000328
+#define NV4097_SET_STENCIL_MASK                 0x0000032C
 #define NV4097_SET_STENCIL_FUNC                 0x00000330
 #define NV4097_SET_STENCIL_FUNC_REF             0x00000334
 #define NV4097_SET_STENCIL_FUNC_MASK            0x00000338
 #define NV4097_SET_STENCIL_OP_FAIL              0x0000033C
 #define NV4097_SET_STENCIL_OP_ZFAIL             0x00000340
 #define NV4097_SET_STENCIL_OP_ZPASS             0x00000344
+#define NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE 0x00000348
+#define NV4097_SET_BACK_STENCIL_MASK            0x0000034C
+#define NV4097_SET_BACK_STENCIL_FUNC            0x00000350
+#define NV4097_SET_BACK_STENCIL_FUNC_REF        0x00000354
+#define NV4097_SET_BACK_STENCIL_FUNC_MASK       0x00000358
+#define NV4097_SET_BACK_STENCIL_OP_FAIL         0x0000035C
+#define NV4097_SET_BACK_STENCIL_OP_ZFAIL        0x00000360
+#define NV4097_SET_BACK_STENCIL_OP_ZPASS        0x00000364
 #define NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE     0x00000380
 #define NV4097_SET_DEPTH_BOUNDS_MIN             0x00000384  /* float */
 #define NV4097_SET_DEPTH_BOUNDS_MAX             0x00000388  /* float */
@@ -251,6 +260,7 @@ typedef struct rsx_state {
     u32 surface_color_pitch[RSX_MAX_RENDER_TARGETS];
     u32 surface_zeta_offset;
     u32 surface_zeta_pitch;
+    u32 surface_zeta_dma;
     u32 surface_clip_x, surface_clip_y;
     u32 surface_clip_w, surface_clip_h;
     u32 color_target;
@@ -279,8 +289,12 @@ typedef struct rsx_state {
 
     /* Stencil */
     int stencil_test_enable;
+    int stencil_two_sided;
     u32 stencil_func, stencil_ref, stencil_mask;
+    u32 stencil_write_mask;
     u32 stencil_op_fail, stencil_op_zfail, stencil_op_zpass;
+    u32 back_stencil_func, back_stencil_ref, back_stencil_mask, back_stencil_write_mask;
+    u32 back_stencil_op_fail, back_stencil_op_zfail, back_stencil_op_zpass;
 
     /* Culling */
     int cull_face_enable;
@@ -333,6 +347,8 @@ typedef struct rsx_state {
     u32 begin_epoch;
     u32 index_array_offset;
     u32 index_array_dma;
+    /* Nonzero only while dispatching a FIFO packet of consecutive index draws. */
+    u64 index_packet_serial;
 
     /* Shader state */
     /* RSX viewport transform (SET_VIEWPORT_OFFSET 0x0A20 / _SCALE 0x0A30,

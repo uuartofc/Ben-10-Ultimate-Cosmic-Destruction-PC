@@ -99,6 +99,7 @@ void     cellGcmTickVBlank(void);
 void     cellGcmTickFlip(void);
 int      cellGcm_take_flip_pending(void);
 void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
+void     cellGcm_fifo_kick_wait(unsigned ms);
 unsigned cellGcm_flip_request_count(void);
 }
 
@@ -186,60 +187,39 @@ static DWORD WINAPI frame_clock(LPVOID)
     fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
             rsx_ok ? "OK -- window open" : "FAILED");
 
-    unsigned  last_flip = 0;
-    ULONGLONG next_tick = GetTickCount64();
+    LARGE_INTEGER frequency, start;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    LONGLONG next_tick = start.QuadPart;
+    const LONGLONG vblank_period = frequency.QuadPart * 16 / 1000;
+    const char* vsync = getenv("D3D12_VSYNC");
+    const bool unlocked_present = vsync && strcmp(vsync, "0") == 0;
 
     for (;;) {
-        Sleep(4);
-        ULONGLONG now = GetTickCount64();
+        cellGcm_fifo_kick_wait(unlocked_present ? 1 : 4);
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
 
         int fired = 0;
-        while ((long long)(now - next_tick) >= 0 && fired < 240) {
+        while (now.QuadPart >= next_tick && fired < 240) {
             cellGcmTickVBlank();
             cellGcmTickFlip();
-            /* Present a pending flip BEFORE draining any further. The flip
-             * fires at a get==put frame boundary on the guest thread, so the
-             * batch held right now is exactly the completed frame; presenting
-             * after the drain races the guest's next-frame writes and shows a
-             * mixed one. */
-            if (rsx_ok && cellGcm_take_flip_pending()) {
-                present_guest_frame();
-                last_flip = cellGcm_flip_request_count();
-            }
-            /* Drain the FIFO every tick. This is what writes the RSX sync-fence
-             * labels the game's per-frame logic blocks on, so it has to keep
-             * advancing at 60 Hz even while present() throttles. */
-            if (rsx_ok) cellGcm_rsx_process_fifo();
-            next_tick += 16;             /* ~60 Hz */
+            next_tick += vblank_period;
             fired++;
         }
-        if (fired >= 240) next_tick = now;   /* fell too far behind -- resync */
+        if (fired >= 240) next_tick = now.QuadPart;   /* fell too far behind -- resync */
 
-        /* Drain at the outer cadence too, not only on the 16 ms tick: titles
-         * fence every render pass on a label the drain writes, and one wave of
-         * those at 16 ms apiece paces the guest into single-figure frame rates.
-         * The real RSX writes them in microseconds. */
+        /* Service the FIFO whenever the guest signals it. Consume an already
+         * pending frame before touching the next one. The drain stops on an
+         * in-stream flip, so that completed frame can be claimed immediately. */
         if (rsx_ok) {
-            if (cellGcm_take_flip_pending()) {
-                present_guest_frame();
-                last_flip = cellGcm_flip_request_count();
-            }
+            if (cellGcm_take_flip_pending()) present_guest_frame();
             cellGcm_rsx_process_fifo();
-
-            if (rsx_backend_pump() != 0) {
-                rsx_ok = 0;              /* window closed */
-                continue;
-            }
-            /* Present on a guest flip. A present on a fixed clock can catch the
-             * drain mid-frame and flash a partial one. Before the first flip
-             * present freely, so the window is not blank during boot. */
-            unsigned fc = cellGcm_flip_request_count();
-            if (fc != last_flip) {
-                present_guest_frame();
-                last_flip = fc;
-            } else if (fc == 0) {
+            if (unlocked_present) cellGcmTickFlip();
+            if (cellGcm_take_flip_pending()) present_guest_frame();
+            else if (fired && cellGcm_flip_request_count() == 0)
                 rsx_backend_present();
-            }
+            if (rsx_backend_pump() != 0) rsx_ok = 0;
         }
     }
     return 0;

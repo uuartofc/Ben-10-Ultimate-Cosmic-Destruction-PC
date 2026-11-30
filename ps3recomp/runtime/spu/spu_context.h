@@ -247,6 +247,9 @@ typedef struct spu_context {
     uint32_t rcv_evt[4];
     int      rcv_evt_n;             /* remaining unread reply words */
     int      rcv_evt_i;
+    int      (*receive_event)(struct spu_context*);
+    const int32_t* interp_stop_requested;
+    int      (*audio_dma_put)(uint32_t ea, void* target, const void* source, uint32_t size);
     spu_channel ch_out_intr_mbox;   /* SPU -> PPU interrupt mailbox */
     spu_channel ch_sig_notify[2];   /* Signal notification 1 & 2 */
 
@@ -276,6 +279,7 @@ typedef struct spu_context {
      * intercepts branches to the two reserved kernel-service addresses below
      * only when this is set. */
     int policy_mode;
+    int hle_spurs_task;         /* direct interpreted task using an HLE taskset context */
 
     /* Resident code-overlay image id (0 = none). FMOD's mixer swaps per-DSP
      * plugin code in and out of ONE LS scratch region (e.g. the Compressor

@@ -336,6 +336,16 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     if(PS3RECOMP_HAS_MSSE41)
         target_compile_options(ps3recomp_runtime PRIVATE -msse4.1)
     endif()
+    if(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
+        check_c_compiler_flag(-mavx2 PS3RECOMP_HAS_MAVX2)
+        if(PS3RECOMP_HAS_MAVX2)
+            set_property(SOURCE runtime/spu/spu_interp_avx2.c APPEND PROPERTY COMPILE_OPTIONS -mavx2)
+            set_property(SOURCE runtime/spu/spu_interp_avx2.c APPEND PROPERTY COMPILE_DEFINITIONS
+                PS3RECOMP_SPU_INTERP_AVX2_STEP)
+            set_property(SOURCE runtime/spu/spu_interp.c APPEND PROPERTY COMPILE_DEFINITIONS
+                PS3RECOMP_SPU_INTERP_HAS_AVX2)
+        endif()
+    endif()
 elseif(MSVC)
     # Real cl.exe -- clang-cl reports its id as Clang and is handled above.
     #

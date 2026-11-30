@@ -53,6 +53,19 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea);
 
 /* Is `addr`'s line marked? The PPU store fast path -- a range-free O(1) bitmap
  * lookup guarded by a global that is zero until the first GETLLAR. */
+#define SPU_COH_LINE_SHIFT 7u
+#define SPU_COH_BITMAP_SIZE (1u << (32u - SPU_COH_LINE_SHIFT - 3u))
+extern unsigned char g_spu_coh_bitmap[SPU_COH_BITMAP_SIZE];
+extern int g_spu_coh_armed;
+
+static inline int spu_coh_is_reserved_inline(uint32_t addr)
+{
+    if (!__atomic_load_n(&g_spu_coh_armed, __ATOMIC_ACQUIRE)) return 0;
+    const uint32_t line = addr >> SPU_COH_LINE_SHIFT;
+    const unsigned char bits = __atomic_load_n(&g_spu_coh_bitmap[line >> 3], __ATOMIC_RELAXED);
+    return (bits >> (line & 7u)) & 1u;
+}
+
 int spu_coh_is_reserved(uint32_t addr);
 
 /* A store by the PPU landed on `ea`'s line. Raise SPU_EVENT_LR on every SPU

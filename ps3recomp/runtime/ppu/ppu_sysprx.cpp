@@ -430,6 +430,25 @@ static void sys_mmapper_allocate_memory_from_container(ppu_context* ctx)
 
 /* A handful of CRT helpers the early boot tends to hit; accept and continue. */
 static void crt_ok(ppu_context* ctx) { ctx->gpr[3] = 0; }
+/* _sys_spu_printf_initialize (NID 0x45FE2FCE) -- sysPrxForUser callback
+ * registration for SPU printf. The port does not currently dispatch SPU printf
+ * callbacks, so retain the real RPCS3 shape (four callback pointers) and return
+ * CELL_OK rather than leaving the import unresolved. */
+static void hle_spu_printf_initialize(ppu_context* ctx)
+{
+    static int warned = 0;
+    if (!warned) {
+        warned = 1;
+        fprintf(stderr,
+                "[hle] _sys_spu_printf_initialize(agcb=0x%08X dgcb=0x%08X "
+                "atcb=0x%08X dtcb=0x%08X) -> CELL_OK\n",
+                (unsigned)(ctx->gpr[3] & 0xFFFFFFFFu),
+                (unsigned)(ctx->gpr[4] & 0xFFFFFFFFu),
+                (unsigned)(ctx->gpr[5] & 0xFFFFFFFFu),
+                (unsigned)(ctx->gpr[6] & 0xFFFFFFFFu));
+    }
+    ctx->gpr[3] = 0;
+}
 static void sys_lwmutex_destroy_counted(ppu_context* ctx)
 {
     { static long long _n=0; _n++;
@@ -850,6 +869,8 @@ extern "C" void ppu_sysprx_register(void)
 {
     ps3_hle_register_ctx(0x15BAE46Bu, "_cellGcmInitBody", hle_cellGcmInitBody);
     ps3_hle_register_ctx(0xEBE5F72Fu, "_sys_spu_image_import", hle_sys_spu_image_import);
+    ps3_hle_register_ctx(0x45FE2FCEu, "_sys_spu_printf_initialize",
+                         hle_spu_printf_initialize);
 
     /* PS3_NET_ONLINE: real host sockets (libs/network/sysNet.c). Registered
      * first because the first registration of a NID wins, so these shadow the

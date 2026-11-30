@@ -26,6 +26,7 @@ static u32 s_gcm_context_ea = 0;
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include "ps3emu/log_first.h"
 
 #ifdef _WIN32
@@ -91,17 +92,12 @@ static volatile int s_flip_lock;
 #define FLIP_UNLOCK() __atomic_store_n(&s_flip_lock, 0, __ATOMIC_RELEASE)
 #endif
 
-/* Count of guest flip requests (SetFlipCommand / SetPrepareFlip). The present
- * loop uses this as the frame boundary: presenting only when a flip arrived
- * keeps partially-drained frames off screen (the ticker otherwise presents on
- * a fixed 16ms clock, and a drain that catches the guest mid-frame -- e.g.
- * while it's blocked in the FIFO-wrap recycle callback -- would show a
- * clear+few-draws frame as a visible flicker). */
-static volatile u32 s_flip_request_count = 0;
+/* Count of completed frame boundaries, used for startup and diagnostics. */
+static atomic_uint s_flip_request_count;
 
 u32 cellGcm_flip_request_count(void)
 {
-    return s_flip_request_count;
+    return atomic_load_explicit(&s_flip_request_count, memory_order_relaxed);
 }
 static u32  s_debug_level = CELL_GCM_DEBUG_LEVEL0;
 
@@ -113,7 +109,7 @@ static u32 s_current_display_buffer_id = 0;
  * the ticker, which presents the accumulated batch BEFORE draining further --
  * presenting on a raw flip-count change raced the drain and showed empty or
  * mixed batches (wave: black flashes, layout flicker). */
-static volatile int s_flip_pending = 0;
+static atomic_int s_flip_pending;
 /* A flip _cellGcmSetFlipCommand queued in the FIFO: | bufferId, bit 8 = ours. */
 #define GCM_FLIP_MARKER 0xFEAD0100u
 /* Flips queued into the command stream by gcm_flip_into_fifo, and how many of
@@ -148,9 +144,13 @@ static int gcm_flip_executed_take(void)
 
 int cellGcm_take_flip_pending(void)
 {
-    int v = s_flip_pending;
-    s_flip_pending = 0;
-    return v;
+    return atomic_exchange_explicit(&s_flip_pending, 0, memory_order_acquire);
+}
+
+static void gcm_mark_flip_ready(void)
+{
+    atomic_fetch_add_explicit(&s_flip_request_count, 1, memory_order_relaxed);
+    atomic_store_explicit(&s_flip_pending, 1, memory_order_release);
 }
 
 /* The flip now names this buffer. The shared draw engine presents on the
@@ -1390,12 +1390,11 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
  * and halved the frame rate). Call AFTER draining. */
 int cellGcm_take_flip_pending_synced(void)
 {
-    if (!s_flip_pending) return 0;
+    if (!atomic_load_explicit(&s_flip_pending, memory_order_acquire)) return 0;
     u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
     u32 get = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
     if (get != put) return 0;   /* frame not fully drained yet */
-    s_flip_pending = 0;
-    return 1;
+    return cellGcm_take_flip_pending();
 }
 
 /* ---- fence (SET_REFERENCE) observability ---------------------------------
@@ -1670,25 +1669,28 @@ static void gcm_rsx_process_fifo_unlocked(void);
  * 16 ms tick per fence was ~0.75 s/frame (the 2 FPS intro). The walker (and
  * the D3D12 backend it feeds) stays on the present thread -- running it from
  * the polling game thread killed the process silently. */
-static HANDLE s_gcm_kick_ev = NULL;
-void* cellGcm_fifo_kick_event(void)
+static _Atomic(HANDLE) s_gcm_kick_ev;
+
+void cellGcm_fifo_kick(void)
 {
-    if (!s_gcm_kick_ev) s_gcm_kick_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
-    return (void*)s_gcm_kick_ev;
+    HANDLE event = atomic_load_explicit(&s_gcm_kick_ev, memory_order_acquire);
+    if (event) SetEvent(event);
 }
 
-/* The present thread's idle wait. It used to be a flat Sleep(4), which meant
- * the kick above was created, signalled -- and waited on by nobody, so a
- * starved guest still paid the full tick. Waiting here instead costs nothing
- * when no one kicks (the timeout is the old sleep) and drains immediately when
- * someone does. */
+/* The renderer owns event creation. A timeout still services vblank, the
+ * window and labels written through paths other than the PUT register. */
 void cellGcm_fifo_kick_wait(unsigned ms)
 {
     static int on = -1;
     if (on < 0) { const char* e = getenv("GCM_FIFO_KICK"); on = (e && *e == '0') ? 0 : 1; }
-    HANDLE ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
-    if (ev) WaitForSingleObject(ev, ms);
-    else    Sleep(ms);
+    HANDLE event = atomic_load_explicit(&s_gcm_kick_ev, memory_order_relaxed);
+    if (on && !event) {
+        event = CreateEventA(NULL, FALSE, FALSE, NULL);
+        atomic_store_explicit(&s_gcm_kick_ev, event, memory_order_release);
+        if (!event) on = 0;
+    }
+    if (event) WaitForSingleObject(event, ms);
+    else Sleep(ms);
 }
 
 
@@ -1718,8 +1720,7 @@ void cellGcm_ref_on_poll(void)
         dry = (s_ref_qhead == s_ref_qtail);
     }
     ReleaseSRWLockExclusive(&s_ref_pub_lock);
-    if (dry && s_gcm_kick_ev)
-        SetEvent(s_gcm_kick_ev);       /* dry: ask the present thread to walk */
+    if (dry) cellGcm_fifo_kick();
 }
 
 static uint64_t s_ft_sema_t0;          /* PS3_FTRACE: when the walker began waiting on the current acquire */
@@ -1957,8 +1958,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 /* Queued by _cellGcmSetFlipCommand, which already did the
                  * guest-visible half of the request. */
                 gcm_set_current_display_buffer(w & 7u);
-                s_flip_pending = 1;
-                s_flip_request_count++;
+                gcm_mark_flip_ready();
                 /* Not past `queued`: a resync may already have written off
                  * this flip. */
                 if (s_fifo_flips_reached != s_fifo_flips_queued) s_fifo_flips_reached++;
@@ -2156,6 +2156,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 s_fifo_getoff += 4 + count * 4;
                 continue;
             }
+            const int indexed_packet = type == 2 && method == NV4097_DRAW_INDEX_ARRAY && count > 1;
+            if (indexed_packet) {
+                static u64 index_packet_serial;
+                s_state.index_packet_serial = ++index_packet_serial;
+            }
             for (u32 i = 0; i < count; i++) {
                 u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                 if (!dea) break;
@@ -2340,6 +2345,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     gcm_2d_method(subch, m, vm_read32(dea));
                 }
             }
+            if (indexed_packet) s_state.index_packet_serial = 0;
             s_fifo_getoff += 4 + count * 4;
             continue;
         }
@@ -2747,8 +2753,7 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
      * the drain does this half when it reaches it (see the 0xFEAD case). */
     if (!in_fifo) {
         gcm_set_current_display_buffer(bufferId);
-        s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
-        s_flip_request_count++;
+        gcm_mark_flip_ready();
         s_flip_direct_pending = 1;
     }
     /* Flip requested but not yet shown: a subsequent cellGcmSetWaitFlip blocks
@@ -2862,7 +2867,7 @@ s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId)
 
     gcm_set_current_display_buffer(bufferId);
     s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
-    s_flip_request_count++;
+    gcm_mark_flip_ready();
     s_last_flip_time = get_timestamp_ns();
 
     /* Invoke the guest flip handler via OPD resolution -- s_flip_handler holds

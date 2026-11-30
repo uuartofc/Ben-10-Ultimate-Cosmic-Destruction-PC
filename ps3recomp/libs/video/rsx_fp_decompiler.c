@@ -160,14 +160,14 @@ u32 rsx_fp_sanitize_constant_word(u32 w)
     return 0;
 }
 
-int rsx_fp_collect_constants(
-    const u8* ucode, u32 max_bytes, rsx_fp_constant_block* out)
+int rsx_fp_copy_constants(
+    const u8* ucode, u32 max_bytes, u32 (*values)[4], u32 capacity)
 {
-    if (!ucode || !out)
+    if (!ucode || !values)
         return -1;
-    memset(out, 0, sizeof(*out));
 
     u32 off = 0;
+    u32 count = 0;
     while (off + 16 <= max_bytes) {
         const u32 w0 = rsx_fp_read_word(ucode + off + 0);
         const u32 w1 = rsx_fp_read_word(ucode + off + 4);
@@ -175,20 +175,32 @@ int rsx_fp_collect_constants(
         const u32 w3 = rsx_fp_read_word(ucode + off + 12);
         off += 16;
         if (fp_instruction_has_constant(w1, w2, w3)) {
-            if (off + 16 > max_bytes ||
-                out->count >= RSX_FP_MAX_INLINE_CONSTANTS)
+            if (off + 16 > max_bytes || count >= capacity)
                 return -1;
             for (u32 component = 0; component < 4; ++component)
-                out->values[out->count][component] =
+                values[count][component] =
                     rsx_fp_sanitize_constant_word(
                         rsx_fp_read_word(ucode + off + component * 4));
-            out->count++;
+            count++;
             off += 16;
         }
         if (w0 & FP_END)
-            return (int)out->count;
+            return (int)count;
     }
     return -1;
+}
+
+int rsx_fp_collect_constants(
+    const u8* ucode, u32 max_bytes, rsx_fp_constant_block* out)
+{
+    if (!ucode || !out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    const int count = rsx_fp_copy_constants(
+        ucode, max_bytes, out->values, RSX_FP_MAX_INLINE_CONSTANTS);
+    if (count >= 0)
+        out->count = (u32)count;
+    return count;
 }
 
 static u64 fp_hash_bytes(const void* data, u32 size, u64 hash)
@@ -456,9 +468,10 @@ void rsx_fp_shadow_desc_from_texture(rsx_fp_shadow_desc* out, u32 format,
     out->unnormalized = (u8)((format & 0x40u) != 0);
 }
 
-u32 rsx_fp_texture_units(const u8* ucode, u32 max_bytes)
+u32 rsx_fp_texture_reads(const u8* ucode, u32 max_bytes, u32* gamma_units)
 {
-    u32 units = 0;
+    u32 units = 0, gamma = 0, bem = 0;
+    if (gamma_units) *gamma_units = 0;
     if (!ucode) return 0;
     for (u32 off = 0; off + 16 <= max_bytes;) {
         const u32 w0 = rsx_fp_read_word(ucode + off);
@@ -468,14 +481,28 @@ u32 rsx_fp_texture_units(const u8* ucode, u32 max_bytes)
         const u32 op = (w0 >> 24) & 63u;
         if (!(w2 & FP_BRANCH) && (op == OP_TEX || op == OP_TXP ||
             op == OP_TXB || op == OP_TXL || op == OP_TXD ||
-            op == OP_TEXBEM || op == OP_TXPBEM))
-            units |= 1u << ((w0 >> FP_TEX_UNIT_SHIFT) & 15u);
+            op == OP_TEXBEM || op == OP_TXPBEM)) {
+            const u32 bit = 1u << ((w0 >> FP_TEX_UNIT_SHIFT) & 15u);
+            units |= bit;
+            if (gamma_units && !(w0 & (1u << 21))) {
+                if (op == OP_TEXBEM || op == OP_TXPBEM) bem |= bit;
+                else gamma |= bit;
+            }
+        }
         off += 16;
         if (!(w2 & FP_BRANCH) && ((w1 & 3u) == 2 || (w2 & 3u) == 2 || (w3 & 3u) == 2))
             off += 16;
-        if (w0 & FP_END) break;
+        if (w0 & FP_END) {
+            if (gamma_units) *gamma_units = gamma & ~bem;
+            break;
+        }
     }
     return units;
+}
+
+u32 rsx_fp_texture_units(const u8* ucode, u32 max_bytes)
+{
+    return rsx_fp_texture_reads(ucode, max_bytes, NULL);
 }
 
 static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
@@ -559,8 +586,13 @@ static void fp_gamma_helper(Out* out)
         "                  (mask & 8u) ? decoded.a : v.a);\n}\n");
 }
 
-/* Texture sign expansion: units a TEX/TXP/TXB/TXL fetches from whose
- * expand mask is set. The same walk as the gamma one. */
+static int fp_supports_texel_modifiers(u32 opcode)
+{
+    return opcode == OP_TEX || opcode == OP_TXP || opcode == OP_TXB ||
+           opcode == OP_TXL || opcode == OP_TXD;
+}
+
+/* Texture units that use sign expansion on a translated fetch. */
 u32 rsx_fp_texture_expand_units(const u8* ucode, u32 max_bytes,
                                  const u8 expand_masks[16])
 {
@@ -572,8 +604,7 @@ u32 rsx_fp_texture_expand_units(const u8* ucode, u32 max_bytes,
         const u32 w2 = rsx_fp_read_word(ucode + off + 8);
         const u32 w3 = rsx_fp_read_word(ucode + off + 12);
         const u32 op = (w0 >> 24) & 63u, unit = (w0 >> FP_TEX_UNIT_SHIFT) & 15u;
-        if (!(w2 & FP_BRANCH) && expand_masks[unit] &&
-            (op == OP_TEX || op == OP_TXP || op == OP_TXB || op == OP_TXL))
+        if (!(w2 & FP_BRANCH) && expand_masks[unit] && fp_supports_texel_modifiers(op))
             units |= 1u << unit;
         off += 16;
         if (!(w2 & FP_BRANCH) && ((w1 & 3u) == 2 || (w2 & 3u) == 2 || (w3 & 3u) == 2)) off += 16;
@@ -582,7 +613,7 @@ u32 rsx_fp_texture_expand_units(const u8* ucode, u32 max_bytes,
     return 0;
 }
 
-/* Units a TEX/TXP/TXB/TXL reads with EXP_TEX (OPDEST bit 21, _bx2). */
+/* Units read with EXP_TEX (OPDEST bit 21, _bx2). */
 u32 rsx_fp_texture_bx2_units(const u8* ucode, u32 max_bytes)
 {
     if (!ucode) return 0;
@@ -593,8 +624,7 @@ u32 rsx_fp_texture_bx2_units(const u8* ucode, u32 max_bytes)
         const u32 w2 = rsx_fp_read_word(ucode + off + 8);
         const u32 w3 = rsx_fp_read_word(ucode + off + 12);
         const u32 op = (w0 >> 24) & 63u, unit = (w0 >> FP_TEX_UNIT_SHIFT) & 15u;
-        if (!(w2 & FP_BRANCH) && (w0 & (1u << 21)) &&
-            (op == OP_TEX || op == OP_TXP || op == OP_TXB || op == OP_TXL))
+        if (!(w2 & FP_BRANCH) && (w0 & (1u << 21)) && fp_supports_texel_modifiers(op))
             units |= 1u << unit;
         off += 16;
         if (!(w2 & FP_BRANCH) && ((w1 & 3u) == 2 || (w2 & 3u) == 2 || (w3 & 3u) == 2)) off += 16;
@@ -871,7 +901,7 @@ static int rsx_fp_decompile_internal(
         }
 
         if (gamma_masks && gamma_masks[tex_unit] && !(w0 & (1u << 21)) &&
-            (opcode == OP_TXD || opcode == OP_TEXBEM || opcode == OP_TXPBEM)) {
+            (opcode == OP_TEXBEM || opcode == OP_TXPBEM)) {
             static u32 reported;
             if (PS3_LOG_FIRST(reported, 32))
                 fprintf(stderr, "[RSX fp] gamma fetch opcode %u unsupported on unit %u\n", opcode, tex_unit);
@@ -899,6 +929,8 @@ static int rsx_fp_decompile_internal(
         case OP_MAD: snprintf(rhs, sizeof(rhs), "(%s) * (%s) + (%s)", a, b, c); break;
         case OP_DP3: snprintf(rhs, sizeof(rhs), "dot((%s).xyz, (%s).xyz)", a, b); break;
         case OP_DP4: snprintf(rhs, sizeof(rhs), "dot((%s), (%s))", a, b); break;
+        case OP_DDX: snprintf(rhs, sizeof(rhs), "ddx(%s)", a); break;
+        case OP_DDY: snprintf(rhs, sizeof(rhs), "ddy(%s)", a); break;
         case OP_MIN: snprintf(rhs, sizeof(rhs), "min((%s), (%s))", a, b); break;
         case OP_MAX: snprintf(rhs, sizeof(rhs), "max((%s), (%s))", a, b); break;
         case OP_FRC: snprintf(rhs, sizeof(rhs), "frac(%s)", a); break;
@@ -1001,6 +1033,17 @@ static int rsx_fp_decompile_internal(
                          "rsx_tex[%u].Sample(rsx_samp[%u], (%s).xy / (%s).w)",
                          tex_unit, tex_unit, a, a);
             break;
+        case OP_TXD: {
+            /* TXD sources are coordinates, dUV/dx and dUV/dy. */
+            const char* swizzle = (tex_sep_mask & (1u << tex_unit)) ? "xyz" : "xy";
+            char texture[32];
+            snprintf(texture, sizeof(texture), tex_sep_mask ? "rsx_tex%u" : "rsx_tex[%u]", tex_unit);
+            const int length = snprintf(rhs, sizeof(rhs),
+                "%s.SampleGrad(rsx_samp[%u], (%s).%s, (%s).%s, (%s).%s)",
+                texture, tex_unit, a, swizzle, b, swizzle, c, swizzle);
+            if (length < 0 || (size_t)length >= sizeof(rhs)) return -1;
+            break;
+        }
         case OP_TXB: case OP_TXL: {
             /* Biased / explicit-LOD sample; bias or LOD is src1.x (RPCS3
              * TEXTURE_SAMPLE2D_BIAS / _LOD). GH3's fret buttons and fret lines
@@ -1047,7 +1090,7 @@ static int rsx_fp_decompile_internal(
         }
 
         if (gamma_masks && gamma_masks[tex_unit] && !(w0 & (1u << 21)) &&
-            (opcode == OP_TEX || opcode == OP_TXP || opcode == OP_TXB || opcode == OP_TXL)) {
+            fp_supports_texel_modifiers(opcode)) {
             char sample[sizeof rhs]; memcpy(sample, rhs, sizeof sample);
             const int length = snprintf(rhs, sizeof rhs, "_rsx_gamma_input(%s, %uu)",
                                         sample, gamma_masks[tex_unit] & 15u);
@@ -1062,7 +1105,7 @@ static int rsx_fp_decompile_internal(
          * A comparison fetch has nothing to expand. */
         if (((w0 & (1u << 21)) || (expand_masks && expand_masks[tex_unit])) &&
             !(shadow && shadow[tex_unit].enabled) &&
-            (opcode == OP_TEX || opcode == OP_TXP || opcode == OP_TXB || opcode == OP_TXL)) {
+            fp_supports_texel_modifiers(opcode)) {
             const int bx2 = (w0 & (1u << 21)) != 0;
             u32 mask = bx2 ? 15u : (expand_masks[tex_unit] & 0x1Fu);
             if (!bx2 && gamma_masks) mask &= ~(gamma_masks[tex_unit] & 15u);
@@ -1073,7 +1116,7 @@ static int rsx_fp_decompile_internal(
                 if (length < 0 || (size_t)length >= sizeof rhs) return -1;
             }
         } else if (((w0 & (1u << 21)) || (expand_masks && expand_masks[tex_unit])) &&
-                   (opcode == OP_TXD || opcode == OP_TEXBEM || opcode == OP_TXPBEM)) {
+                   (opcode == OP_TEXBEM || opcode == OP_TXPBEM)) {
             static u32 reported;
             if (PS3_LOG_FIRST(reported, 32))
                 fprintf(stderr, "[RSX fp] sign-expand fetch opcode %u unsupported on unit %u (read unexpanded)\n",
@@ -1205,7 +1248,7 @@ static int rsx_fp_decompile_internal(
      * interpolated depth of the primitive, so a full-screen pass that rebuilds
      * a depth buffer writes the quad's constant depth instead. The output
      * becomes a struct even for one colour target. */
-    const int depth_export = ctrl != RSX_FP_CTRL_AUTO && (ctrl & 0xEu) != 0u;
+    const int depth_export = ctrl != RSX_FP_CTRL_AUTO && (ctrl & RSX_FP_CTRL_DEPTH_EXPORT) != 0u;
     if (dbg_here) {
         static u32 reported;
         if (PS3_LOG_FIRST(reported, 8))
@@ -1654,13 +1697,14 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
  * inside the emitter keeps it beside rsx_fp_apply_alpha_test, which already
  * works this way, and leaves every non-UNNORM program byte-identical.
  *
- * Cube units are skipped: their coordinate is a float3 direction, and
- * RSX_TEX_FMT_UNNORM has no meaning for one.
+ * Explicit gradients must receive the same scaling as the coordinates.
+ * This pass operates on two-dimensional texture units.
  */
 int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
                               const u32 dim[][2], u32 cube_mask)
 {
     if (!hlsl || !unnorm_mask) return 0;
+    size_t used = strlen(hlsl);
     int patched = 0;
 
     for (u32 u = 0; u < 16; u++) {
@@ -1669,49 +1713,62 @@ int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
         const u32 w = dim[u][0], h = dim[u][1];
         if (!w || !h) continue;
 
-        /* Both spellings the emitter produces for a 2D unit. */
-        char needles[2][40];
-        snprintf(needles[0], sizeof needles[0], "rsx_tex[%u].Sample(rsx_samp[%u],", u, u);
-        snprintf(needles[1], sizeof needles[1], "rsx_tex%u.Sample(rsx_samp[%u],", u, u);
+        char volume[40];
+        snprintf(volume, sizeof volume, "Texture3D   rsx_tex%u :", u);
+        if (strstr(hlsl, volume)) continue;
+
+        char scale[80];
+        snprintf(scale, sizeof scale, " * float2(%.9g, %.9g)",
+                 1.0 / (double)w, 1.0 / (double)h);
+        const size_t scale_size = strlen(scale);
+
+        /* The emitter uses independent names when any cube or volume is bound. */
+        char needles[2][32];
+        snprintf(needles[0], sizeof needles[0], "rsx_tex[%u].Sample", u);
+        snprintf(needles[1], sizeof needles[1], "rsx_tex%u.Sample", u);
 
         for (int nidx = 0; nidx < 2; nidx++) {
             const char* needle = needles[nidx];
-            const u32 nlen = (u32)strlen(needle);
-            for (;;) {
-                char* at = strstr(hlsl, needle);
-                if (!at) break;
-                /* The '(' of Sample(, then its matching ')'. */
-                char* open = at + nlen - 1;   /* the ',' ... step back to '(' */
-                while (open > at && *open != '(') open--;
-                if (*open != '(') break;
+            const size_t needle_size = strlen(needle);
+            for (char* scan = hlsl, *site; (site = strstr(scan, needle)) != NULL;) {
+                scan = site + needle_size;
+                const int gradient = strncmp(scan, "Grad(", 5) == 0;
+                if (!gradient && *scan != '(') continue;
+
+                char* args = scan + (gradient ? 5 : 1);
+                char sampler[32];
+                snprintf(sampler, sizeof sampler, "rsx_samp[%u],", u);
+                const size_t sampler_size = strlen(sampler);
+                if (strncmp(args, sampler, sampler_size) != 0) continue;
+                args += sampler_size;
+
+                char* ends[3];
+                const int arg_count = gradient ? 3 : 1;
+                int count = 0;
                 int depth = 0;
-                char* p = open;
-                for (; *p; p++) {
-                    if (*p == '(') depth++;
-                    else if (*p == ')') { depth--; if (!depth) break; }
+                for (char* p = args; *p; p++) {
+                    if (!depth && (*p == ',' || *p == ')')) {
+                        ends[count++] = p;
+                        if (count == arg_count || *p == ')') break;
+                    } else if (*p == '(') {
+                        depth++;
+                    } else if (*p == ')') {
+                        depth--;
+                    }
                 }
-                if (*p != ')') break;
+                if (count != arg_count || *ends[count - 1] != ')') continue;
+                if (used + scale_size * arg_count + 1 > hlsl_size) return -1;
 
-                char scale[80];
-                snprintf(scale, sizeof scale, " * float2(%.9g, %.9g)",
-                         1.0 / (double)w, 1.0 / (double)h);
-                const u32 slen = (u32)strlen(scale);
-                const u32 used = (u32)strlen(hlsl);
-                if (used + slen + 1 > hlsl_size) return -1;
-
-                memmove(p + slen, p, used - (u32)(p - hlsl) + 1);
-                memcpy(p, scale, slen);
+                /* Insert from right to left so earlier argument offsets remain valid. */
+                while (count > 0) {
+                    char* end = ends[--count];
+                    memmove(end + scale_size, end, used - (size_t)(end - hlsl) + 1);
+                    memcpy(end, scale, scale_size);
+                    used += scale_size;
+                }
                 patched++;
-
-                /* Mark this call site done so the next strstr moves past it:
-                 * the inserted text is inside the call, so an unmarked scan
-                 * would find the same site forever. */
-                memcpy(at, "rsx_TEX", 7);
             }
         }
-        /* Restore the marker. */
-        for (char* q = hlsl; (q = strstr(q, "rsx_TEX")) != NULL; )
-            memcpy(q, "rsx_tex", 7);
     }
     return patched;
 }
@@ -1784,6 +1841,14 @@ int rsx_fp_apply_srgb_output(char* hlsl, u32 capacity)
     memmove(hlsl + helper_len, hlsl, prefix + (size_t)n + 1);
     memcpy(hlsl, helper, helper_len);
     return 1;
+}
+
+int rsx_fp_decompile_color_ex(
+    const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
+    const u8 gamma_masks[16], char* out, u32 out_size)
+{
+    return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, tex_cube_mask, 0,
+        0, NULL, gamma_masks, NULL, out, out_size, NULL);
 }
 
 int rsx_fp_decompile_buffered_color_ex(

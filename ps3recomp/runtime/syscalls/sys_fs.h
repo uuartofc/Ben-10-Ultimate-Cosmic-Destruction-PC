@@ -112,6 +112,9 @@ extern char g_sys_fs_root[512];
 /* Path translation: convert PS3 path to host path */
 void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size);
 
+/* Generation of the newest open Bink stream, or zero when none is open. */
+uint32_t sys_fs_active_bink_id(void);
+
 /* Syscall handlers */
 int64_t sys_fs_open(ppu_context* ctx);
 int64_t sys_fs_read(ppu_context* ctx);

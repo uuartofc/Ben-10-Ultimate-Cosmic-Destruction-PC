@@ -768,6 +768,8 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         ctx->resv_valid = 0;                           /* reservation consumed */
         spu_lockline_unlock();
         if (ctx->atomic_stat == 0) {
+            ps3_bink_trace_put(ea, MFC_ATOMIC_LINE, ls, ctx->pc & SPU_LS_MASK,
+                               ctx->gpr[0]._u32[0] & SPU_LS_MASK, cmd, ctx->mfc_tag & 31u);
             spu_taskset_line_committed(ea & ~127u);
             if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
         }
@@ -787,6 +789,8 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         spu_coh_notify_write(ea);
         ctx->resv_valid = 0; ctx->atomic_stat = 2;   /* PUTLLUC complete */
         spu_lockline_unlock();
+        ps3_bink_trace_put(ea, MFC_ATOMIC_LINE, ls, ctx->pc & SPU_LS_MASK,
+                           ctx->gpr[0]._u32[0] & SPU_LS_MASK, cmd, ctx->mfc_tag & 31u);
         spu_taskset_line_committed(ea & ~127u);
         if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
         return 1;
@@ -1020,7 +1024,9 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
     yz_lockstep_block_begin(ctx);          /* release the run token before the OS wait */
     {
         unsigned long long start = GetTickCount64(), next_hb = 2000;
-        while (!spu_ch_ready(ctx, channel)) {
+        while (!spu_ch_ready(ctx, channel) &&
+               !(ctx->interp_stop_requested &&
+                 __atomic_load_n(ctx->interp_stop_requested, __ATOMIC_ACQUIRE))) {
             AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
             if (!spu_ch_ready(ctx, channel))
                 SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
@@ -1798,8 +1804,11 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
     uint32_t num = raw & 0x0F;
     /* SPU_SYSCALL_IMG=<n>: every syscall of image n, uncapped (the 24-line
      * budget is spent by FMOD's WAIT_SIGNAL loop long before a later task). */
-    static int s_si = -2;
-    if (s_si == -2) { const char* e = getenv("SPU_SYSCALL_IMG"); s_si = e ? atoi(e) : -1; }
+    static int s_si = INT32_MIN;
+    if (s_si == INT32_MIN) {
+        const char* image = getenv("SPU_SYSCALL_IMG");
+        s_si = image ? atoi(image) : INT32_MAX;
+    }
     { static int _n = 0; if (PS3_LOG_FIRST(_n, 24) || ctx->image_id == s_si)
         fprintf(stderr, "[spu] SPURS taskset syscall num=%u (raw=0x%X args=0x%08X) image=%d link/r0=0x%05X wobj@2FDC=0x%02X%02X%02X%02X\n",
                 num, raw, ctx->gpr[4]._u32[0], ctx->image_id, ctx->gpr[0]._u32[0] & SPU_LS_MASK,

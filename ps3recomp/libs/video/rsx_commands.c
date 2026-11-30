@@ -15,6 +15,7 @@
  */
 
 #include "rsx_commands.h"
+#include "cellGcmSys.h"
 #include "ps3emu/milestone.h"   /* ps3_ms -- boot milestone log */
 #include <stdio.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
@@ -69,10 +70,11 @@ void rsx_state_init(rsx_state* state)
     /* Default depth */
     state->depth_func = 1; /* LESS */
     state->depth_mask = 1;
+    state->zstencil_clear_value = 0xFFFFFF00u;
 
     /* Default cull */
-    state->cull_face = 1; /* BACK */
-    state->front_face = 0; /* CW */
+    state->cull_face = 0x0405; /* BACK */
+    state->front_face = 0x0901; /* CCW */
 
     /* Default color mask: all channels writable (A|R|G|B) */
     state->color_mask = 0x01010101;
@@ -81,9 +83,16 @@ void rsx_state_init(rsx_state* state)
     state->stencil_func = 0x0207; /* ALWAYS */
     state->stencil_ref = 0;
     state->stencil_mask = 0xFF;
+    state->stencil_write_mask = 0xFF;
     state->stencil_op_fail = 0x1E00;  /* KEEP */
     state->stencil_op_zfail = 0x1E00; /* KEEP */
     state->stencil_op_zpass = 0x1E00; /* KEEP */
+    state->back_stencil_func = 0x0207;
+    state->back_stencil_mask = 0xFF;
+    state->back_stencil_write_mask = 0xFF;
+    state->back_stencil_op_fail = 0x1E00;
+    state->back_stencil_op_zfail = 0x1E00;
+    state->back_stencil_op_zpass = 0x1E00;
 
     /* Default alpha test */
     state->alpha_func = 0x0207; /* ALWAYS */
@@ -419,6 +428,11 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
         return 0;
       } }
+    if (method == NV4097_SET_CONTEXT_DMA_ZETA) {
+        state->surface_zeta_dma = data;
+        return 0;
+    }
+
     if ((method >= 0x200 && method <= 0x23C) ||
         (method >= 0x280 && method <= 0x28C))
         return process_surface_method(state, method, data);
@@ -517,8 +531,12 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
               if (!_first) fprintf(stderr, "[RSX] CLEAR_SURFACE new mask=0x%X color=0x%08X\n",
                                    data, state->color_clear_value); } }
         if (s_backend && s_backend->clear) {
-            float depth = (float)(state->zstencil_clear_value >> 8) / (float)0xFFFFFF;
-            u8 stencil = state->zstencil_clear_value & 0xFF;
+            /* The clear word has the same layout as the active depth surface. */
+            const u32 clear = state->zstencil_clear_value;
+            const int z16 = ((state->surface_format >> 5) & 7u) == CELL_GCM_SURFACE_Z16;
+            const float depth = z16 ? (float)(clear & 0xFFFFu) / 65535.0f
+                                    : (float)(clear >> 8) / 16777215.0f;
+            const u8 stencil = z16 ? 0 : (u8)(clear & 0xFFu);
             s_backend->clear(s_backend->userdata, data,
                            state->color_clear_value, depth, stencil);
         }
@@ -570,6 +588,16 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         state->stencil_dirty = 1;
         return 0;
     }
+    if (method == NV4097_SET_STENCIL_MASK) {
+        state->stencil_write_mask = data & 0xFFu;
+        state->stencil_dirty = 1;
+        return 0;
+    }
+    if (method == NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE) {
+        state->stencil_two_sided = data & 1u;
+        state->stencil_dirty = 1;
+        return 0;
+    }
     if (method == NV4097_SET_STENCIL_FUNC) {
         state->stencil_func = data;
         state->stencil_dirty = 1;
@@ -597,6 +625,20 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     }
     if (method == NV4097_SET_STENCIL_OP_ZPASS) {
         state->stencil_op_zpass = data;
+        state->stencil_dirty = 1;
+        return 0;
+    }
+    if (method >= NV4097_SET_BACK_STENCIL_MASK && method <= NV4097_SET_BACK_STENCIL_OP_ZPASS) {
+        switch (method) {
+        case NV4097_SET_BACK_STENCIL_MASK: state->back_stencil_write_mask = data & 0xFFu; break;
+        case NV4097_SET_BACK_STENCIL_FUNC: state->back_stencil_func = data; break;
+        case NV4097_SET_BACK_STENCIL_FUNC_REF: state->back_stencil_ref = data & 0xFFu; break;
+        case NV4097_SET_BACK_STENCIL_FUNC_MASK: state->back_stencil_mask = data & 0xFFu; break;
+        case NV4097_SET_BACK_STENCIL_OP_FAIL: state->back_stencil_op_fail = data; break;
+        case NV4097_SET_BACK_STENCIL_OP_ZFAIL: state->back_stencil_op_zfail = data; break;
+        case NV4097_SET_BACK_STENCIL_OP_ZPASS: state->back_stencil_op_zpass = data; break;
+        default: return 0;
+        }
         state->stencil_dirty = 1;
         return 0;
     }

@@ -31,6 +31,19 @@ sys_fs_fd_info  g_sys_fs_fds[SYS_FS_FD_MAX];
 sys_fs_dir_info g_sys_fs_dirs[SYS_FS_DIR_MAX];
 char            g_sys_fs_root[512] = ".";
 
+static uint32_t s_bink_ids[SYS_FS_FD_MAX];
+static uint32_t s_next_bink_id;
+
+uint32_t sys_fs_active_bink_id(void)
+{
+    uint32_t newest = 0;
+    for (int i = 0; i < SYS_FS_FD_MAX; ++i) {
+        const uint32_t id = __atomic_load_n(&s_bink_ids[i], __ATOMIC_ACQUIRE);
+        if (id > newest) newest = id;
+    }
+    return newest;
+}
+
 static void write_be32(uint32_t addr, uint32_t val)
 {
     uint32_t* p = (uint32_t*)vm_to_host(addr);
@@ -474,6 +487,12 @@ int64_t sys_fs_open(ppu_context* ctx)
     strncpy(f->path, host_path, sizeof(f->path) - 1);
     f->path[sizeof(f->path) - 1] = '\0';
 
+    const char* extension = strrchr(ps3_path, '.');
+    if (extension && (strcmp(extension, ".bik") == 0 || strcmp(extension, ".BIK") == 0)) {
+        uint32_t id = __atomic_add_fetch(&s_next_bink_id, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_bink_ids[slot], id, __ATOMIC_RELEASE);
+    }
+
     /* FD is slot + 3 (reserve 0=stdin, 1=stdout, 2=stderr) */
     int32_t fd = slot + 3;
     write_be32(fd_out, (uint32_t)fd);
@@ -613,6 +632,7 @@ int64_t sys_fs_close(ppu_context* ctx)
         fclose(f->fp);
         f->fp = NULL;
     }
+    __atomic_store_n(&s_bink_ids[slot], 0, __ATOMIC_RELEASE);
     f->active = 0;
 
     return CELL_OK;
@@ -1074,6 +1094,7 @@ int64_t sys_fs_ftruncate(ppu_context* ctx)
 void sys_fs_init(lv2_syscall_table* tbl)
 {
     memset(g_sys_fs_fds,  0, sizeof(g_sys_fs_fds));
+    memset(s_bink_ids, 0, sizeof(s_bink_ids));
     memset(g_sys_fs_dirs, 0, sizeof(g_sys_fs_dirs));
 
     lv2_syscall_register(tbl, SYS_FS_OPEN,      sys_fs_open);
