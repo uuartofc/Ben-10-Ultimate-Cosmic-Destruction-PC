@@ -56,7 +56,9 @@ A cutscene `romd_a.bik` tem 1.859 quadros a 30 fps. No replay sem comandos duran
 
 Na pré-missão de The Catacombs, o rastreio encontrou cerca de 14 blocos produzidos por segundo, diante dos 187,5 que o mixer consome. Na amostra detalhada, a troca de eventos entre as threads ficava em torno de 0,1 ms e o trabalho entre os eventos executava mais de um milhão de instruções da SPU por bloco. Recompilar o mixer e dois módulos de áudio ainda deixou as lacunas no replay que entrou em Change Forms. Os registros estão em `Ben10_Workspace/evidencias/pre-missao-cadencia`.
 
-O build experimental com `-FmodBlocks` gera blocos nativos de mixagem e decodificação a partir do `EBOOT.elf` local de BLUS30663. O runtime usa o caminho AVX2 quando os bytes do bloco conferem com a imagem em execução. As instruções de controle e os blocos incompatíveis seguem pelo interpretador. A comparação isolada de 1.970 blocos produziu os mesmos registradores, memória local e endereço de execução. A cadência das falas em gameplay ainda precisa ser medida com esse build.
+O build experimental com `-FmodBlocks` gera blocos nativos de mixagem a partir do `EBOOT.elf` local de BLUS30663. Ele também acelera a decodificação ADPCM mono e estéreo dos bancos de áudio da fase. O runtime verifica o código, as tabelas e os pontos de chamada na memória local da SPU antes de usar o decodificador nativo. O interpretador atende às chamadas fora das condições verificadas.
+
+O teste `Ben10_Port/spu/tests/test_fmod_adpcm.c` compara o PCM e os registradores que o chamador usa em 1.536 casos sintéticos. O registro `[audio-source]` mostra quantos blocos o jogo produziu por segundo, o ritmo aplicado pelo ajuste de áudio e quantos blocos ficaram sem som por falta de dados. `BEN10_FMOD_TIMING=1` também mostra quando o decodificador nativo entrou em uso e quanto tempo a thread do FMOD passou esperando eventos.
 
 ## Apresentação e seleção de aliens
 

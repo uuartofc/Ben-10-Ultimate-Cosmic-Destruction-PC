@@ -168,7 +168,7 @@ typedef struct {
 typedef struct {
     u32 address, block_bytes, blocks;
     u32 first, count;
-    u64 submitted, played, overflow, underrun;
+    u64 submitted, played, overflow, underrun, last_report_submitted;
     u64 slot_sequence[CELL_AUDIO_BLOCK_32];
     AudioDmaBlock completed[AUDIO_DMA_QUEUE_BLOCKS];
 } AudioDmaPort;
@@ -594,7 +594,10 @@ static int audio_mix_stretched(u32 index, float level)
         stretch->ticks = 0;
     }
 
-    if (!stretch->output_frames && !audio_stretch_render(stretch)) return 1;
+    if (!stretch->output_frames && !audio_stretch_render(stretch)) {
+        ++stretch->starved_blocks;
+        return 1;
+    }
     const float* src = stretch->output + (STRETCH_HOP - stretch->output_frames) * 2;
     for (u32 i = 0; i < frames * 2; ++i) s_mix_buffer[i] += src[i];
     stretch->output_frames -= frames;
@@ -750,6 +753,46 @@ static void audio_pending_push(AudioPending* pending, const float* block)
     ++pending->count;
 }
 
+static void audio_log_dma_rate(ULONGLONG elapsed)
+{
+    struct {
+        int active;
+        u64 submitted, played, overflow, underrun, produced;
+        float tempo;
+        unsigned starved_blocks;
+    } ports[CELL_AUDIO_PORT_MAX] = {0};
+
+    mutex_lock(&s_audio_mutex);
+    audio_dma_lock();
+    for (u32 i = 0; i < CELL_AUDIO_PORT_MAX; ++i) {
+        AudioDmaPort* dma = &s_dma_ports[i];
+        AudioStretch* stretch = &s_stretch_ports[i];
+        if (!dma->address) continue;
+        ports[i].active = 1;
+        ports[i].submitted = dma->submitted;
+        ports[i].played = dma->played;
+        ports[i].overflow = dma->overflow;
+        ports[i].underrun = dma->underrun;
+        ports[i].produced = dma->submitted - dma->last_report_submitted;
+        ports[i].tempo = stretch->rate;
+        ports[i].starved_blocks = stretch->starved_blocks;
+        dma->last_report_submitted = dma->submitted;
+        stretch->starved_blocks = 0;
+    }
+    audio_dma_unlock();
+    mutex_unlock(&s_audio_mutex);
+
+    for (u32 i = 0; i < CELL_AUDIO_PORT_MAX; ++i) {
+        if (!ports[i].active) continue;
+        if (ports[i].submitted)
+            fprintf(stderr, "[audio-dma] port %u submitted=%llu played=%llu overflow=%llu underrun=%llu\n",
+                    i, (unsigned long long)ports[i].submitted, (unsigned long long)ports[i].played,
+                    (unsigned long long)ports[i].overflow, (unsigned long long)ports[i].underrun);
+        fprintf(stderr, "[audio-source] port %u %.1f blocks/s tempo=%.3fx stretch-starved=%u blocks\n",
+                i, ports[i].produced * 1000.0 / elapsed, ports[i].tempo, ports[i].starved_blocks);
+    }
+}
+
 static unsigned __stdcall audio_mix_thread_func(void* arg)
 {
     (void)arg;
@@ -842,15 +885,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
                           0u,
 #endif
                           late);
-                  audio_dma_lock();
-                  for (u32 i = 0; i < CELL_AUDIO_PORT_MAX; ++i) {
-                      const AudioDmaPort* dma = &s_dma_ports[i];
-                      if (dma->submitted)
-                          fprintf(stderr, "[audio-dma] port %u submitted=%llu played=%llu overflow=%llu underrun=%llu\n",
-                                  i, (unsigned long long)dma->submitted, (unsigned long long)dma->played,
-                                  (unsigned long long)dma->overflow, (unsigned long long)dma->underrun);
-                  }
-                  audio_dma_unlock();
+                  audio_log_dma_rate(elapsed);
                   blocks = silent = late = 0;
                   dropped_start = g_audio_dropped;
                   window_start = wall;

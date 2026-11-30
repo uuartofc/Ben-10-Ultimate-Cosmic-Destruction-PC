@@ -16,6 +16,7 @@ typedef struct {
     unsigned input_frames, output_frames;
     float next, rate;
     unsigned ticks;
+    unsigned starved_blocks;
     uint64_t last_submitted;
     int has_tail;
 } AudioStretch;
@@ -26,6 +27,7 @@ static inline void audio_stretch_reset(AudioStretch* stretch)
     stretch->next = 0;
     stretch->rate = 1;
     stretch->ticks = 0;
+    stretch->starved_blocks = 0;
     stretch->last_submitted = 0;
     stretch->has_tail = 0;
 }

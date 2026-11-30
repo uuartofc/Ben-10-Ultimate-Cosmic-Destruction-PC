@@ -345,6 +345,15 @@ typedef struct {
     int                 bound_interp;
     int                 bound_worker_started;
     unsigned            events_received;
+    struct {
+        int64_t frequency;
+        int64_t window_start;
+        int64_t wait_ticks;
+        int64_t max_wait_ticks;
+        int64_t cpu_time;
+        unsigned waits;
+        unsigned received;
+    } fmod_timing;
 } spu_thread_t;
 
 typedef struct {
@@ -832,6 +841,62 @@ static uint8_t* spu_thread_get_or_alloc_ls(spu_thread_t* t);   /* fwd (defined b
  * group_start can recognise it and run such workers synchronously. */
 extern int32_t spu_registry_fallback(uint32_t, uint32_t, uint32_t, void*);
 
+/* Thread CPU time, in 100 ns units. Called only at report boundaries. */
+static int64_t spu_thread_cpu_time(void)
+{
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+        return -1;
+    return (((int64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime)
+        + (((int64_t)user.dwHighDateTime << 32) | user.dwLowDateTime);
+}
+
+static void spu_begin_fmod_timing(spu_thread_t* t)
+{
+    memset(&t->fmod_timing, 0, sizeof(t->fmod_timing));
+    const char* enabled = getenv("BEN10_FMOD_TIMING");
+    LARGE_INTEGER frequency, now;
+    if (!enabled || strcmp(enabled, "1") ||
+            !QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&now))
+        return;
+    t->fmod_timing.frequency = frequency.QuadPart;
+    t->fmod_timing.window_start = now.QuadPart;
+    t->fmod_timing.cpu_time = spu_thread_cpu_time();
+}
+
+static void spu_record_fmod_wait(spu_thread_t* t, uint32_t queue, int64_t start, uint32_t result)
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    const int64_t wait_ticks = now.QuadPart - start;
+    t->fmod_timing.wait_ticks += wait_ticks;
+    if (wait_ticks > t->fmod_timing.max_wait_ticks)
+        t->fmod_timing.max_wait_ticks = wait_ticks;
+    ++t->fmod_timing.waits;
+    if (result == CELL_OK) ++t->fmod_timing.received;
+
+    const int64_t elapsed_ticks = now.QuadPart - t->fmod_timing.window_start;
+    if (elapsed_ticks < t->fmod_timing.frequency * 5) return;
+
+    const int64_t cpu_time = spu_thread_cpu_time();
+    const double elapsed_ms = elapsed_ticks * 1000.0 / t->fmod_timing.frequency;
+    const double cpu_ms = cpu_time < 0 || t->fmod_timing.cpu_time < 0
+        ? -1.0 : (cpu_time - t->fmod_timing.cpu_time) / 10000.0;
+    fprintf(stderr,
+        "[fmod-timing] tid=0x%X queue=%u elapsed_ms=%.1f queue_ms=%.1f max_queue_ms=%.1f cpu_ms=%.1f received=%u waits=%u\n",
+        t->tid, queue, elapsed_ms,
+        t->fmod_timing.wait_ticks * 1000.0 / t->fmod_timing.frequency,
+        t->fmod_timing.max_wait_ticks * 1000.0 / t->fmod_timing.frequency,
+        cpu_ms, t->fmod_timing.received, t->fmod_timing.waits);
+
+    t->fmod_timing.window_start = now.QuadPart;
+    t->fmod_timing.cpu_time = cpu_time;
+    t->fmod_timing.wait_ticks = 0;
+    t->fmod_timing.max_wait_ticks = 0;
+    t->fmod_timing.waits = 0;
+    t->fmod_timing.received = 0;
+}
+
 static int spu_receive_bound_event(spu_context* ctx)
 {
     spu_thread_t* t = spu_find_thread(ctx->spu_id);
@@ -855,7 +920,14 @@ static int spu_receive_bound_event(spu_context* ctx)
             t->receiving = ref;
             ReleaseSRWLockExclusive(&s_spu_port_lock);
 
-            result = sys_event_queue_receive_spu(ref, &event, &t->interp_stop_requested);
+            if (t->fmod_timing.frequency) {
+                LARGE_INTEGER start;
+                QueryPerformanceCounter(&start);
+                result = sys_event_queue_receive_spu(ref, &event, &t->interp_stop_requested);
+                spu_record_fmod_wait(t, ref.id, start.QuadPart, result);
+            } else {
+                result = sys_event_queue_receive_spu(ref, &event, &t->interp_stop_requested);
+            }
 
             AcquireSRWLockExclusive(&s_spu_port_lock);
             t->receiving = (sys_spu_queue_ref){0};
@@ -923,7 +995,9 @@ static int32_t spu_interp_fallback(uint32_t tid, uint32_t args_ea,
     extern int cellAudioDmaPut(uint32_t, void*, const void*, uint32_t);
     const spu_group_t* group = spu_find_group(t->group_id);
     const char* stream = getenv("BEN10_AUDIO_DMA_FIFO");
-    const int stream_audio = stream && *stream == '1' && group && t->bound_interp && !strcmp(group->name, "FMOD");
+    const int fmod_bound = group && t->bound_interp && !strcmp(group->name, "FMOD");
+    const int stream_audio = stream && *stream == '1' && fmod_bound;
+    if (fmod_bound) spu_begin_fmod_timing(t);
     int32_t sc = spu_run_interp_thread(ls, entry, t->args, -1,
         t->tid, t->group_id, 0, t->bound_interp ? spu_receive_bound_event : NULL,
         t->bound_interp ? &t->interp_stop_requested : NULL, stream_audio ? cellAudioDmaPut : NULL);

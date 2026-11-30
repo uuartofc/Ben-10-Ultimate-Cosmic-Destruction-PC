@@ -51,9 +51,11 @@ if(BEN10_FMOD_BLOCKS AND WIN32 AND PS3RECOMP_HAS_MAVX2)
     add_custom_target(ben10_fmod_blocks DEPENDS "${FMOD_BLOCKS}")
     add_dependencies(ps3recomp_runtime ben10_fmod_blocks)
     set_property(SOURCE "${PS3RECOMP_DIR}/runtime/spu/spu_interp_avx2.c"
-        TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY INCLUDE_DIRECTORIES "${FMOD_BLOCK_DIR}")
+        TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY INCLUDE_DIRECTORIES
+        "${FMOD_BLOCK_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/spu")
     set_property(SOURCE "${PS3RECOMP_DIR}/runtime/spu/spu_interp_avx2.c"
-        TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY COMPILE_DEFINITIONS BEN10_FMOD_BLOCKS)
+        TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY COMPILE_DEFINITIONS
+        BEN10_FMOD_BLOCKS BEN10_FMOD_ADPCM)
 endif()
 
 set(BEN10_BINK_ELF "" CACHE FILEPATH "Local Ben 10 Bink SPU ELF for optional AOT")
