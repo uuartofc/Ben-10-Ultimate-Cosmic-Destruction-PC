@@ -120,6 +120,10 @@ s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8]);
  * games use slot 0. */
 void cellSysutilQueueEvent(int slot, u32 status, u32 param);
 
+/* Request process shutdown from a host thread. The next guest callback poll
+ * with registered recipients delivers CELL_SYSUTIL_REQUEST_EXITGAME once. */
+void cellSysutilRequestExit(void);
+
 /* value_ea / buf_ea are GUEST addresses, not host pointers: both write into
  * the title's own memory through vm_write*. Spelt u32 so a caller cannot
  * translate the argument first and hand over a host address. */

@@ -7,6 +7,7 @@
 
 #include "cellSysutil.h"
 #include "ps3emu/guest_call.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +51,15 @@ typedef struct {
 } SysutilCallbackSlot;
 
 static SysutilCallbackSlot s_callbacks[CELL_SYSUTIL_MAX_CALLBACKS];
+enum { EXIT_IDLE, EXIT_PENDING, EXIT_DELIVERED };
+static atomic_int s_exit_request;
+
+void cellSysutilRequestExit(void)
+{
+    int idle = EXIT_IDLE;
+    atomic_compare_exchange_strong_explicit(&s_exit_request, &idle, EXIT_PENDING,
+                                            memory_order_relaxed, memory_order_relaxed);
+}
 
 /* ---------------------------------------------------------------------------
  * Sysutil event queue.
@@ -178,18 +188,11 @@ s32 cellSysutilRegisterCallback(s32 slot, CellSysutilCallback func, void* userda
     if (slot < 0 || slot >= CELL_SYSUTIL_MAX_CALLBACKS)
         return CELL_SYSUTIL_ERROR_NUM;
 
-    if (func_addr == 0) {
-        /* Treat as Unregister — matches observed game behaviour. */
-        s_callbacks[slot].guest_opd  = 0;
-        s_callbacks[slot].userdata   = 0;
-        s_callbacks[slot].registered = 0;
-        return CELL_OK;
-    }
-
-    s_callbacks[slot].guest_opd  = func_addr;
-    s_callbacks[slot].userdata   = userdata_addr;
-    s_callbacks[slot].registered = 1;
-
+    /* A NULL function clears the slot. */
+    COMPLETION_LOCK();
+    s_callbacks[slot] = (SysutilCallbackSlot){func_addr, func_addr ? userdata_addr : 0,
+                                             func_addr != 0};
+    COMPLETION_UNLOCK();
     return CELL_OK;
 }
 
@@ -200,11 +203,44 @@ s32 cellSysutilUnregisterCallback(s32 slot)
     if (slot < 0 || slot >= CELL_SYSUTIL_MAX_CALLBACKS)
         return CELL_SYSUTIL_ERROR_NUM;
 
-    s_callbacks[slot].guest_opd  = 0;
-    s_callbacks[slot].userdata   = 0;
-    s_callbacks[slot].registered = 0;
+    COMPLETION_LOCK();
+    s_callbacks[slot] = (SysutilCallbackSlot){0};
+    COMPLETION_UNLOCK();
 
     return CELL_OK;
+}
+
+static void dispatch_sysutil_event(SysutilCallbackSlot callback, u32 status, u32 param)
+{
+    if (g_ps3_guest_caller && callback.registered && callback.guest_opd)
+        g_ps3_guest_caller(callback.guest_opd, status, param, callback.userdata,
+                          0, 0, 0, 0, 0);
+}
+
+static void dispatch_exit_request(void)
+{
+    if (atomic_load_explicit(&s_exit_request, memory_order_relaxed) != EXIT_PENDING ||
+        !g_ps3_guest_caller)
+        return;
+
+    /* A host window can close before the game has registered its callbacks.
+     * Leave the exit pending until a guest poll has a recipient. */
+    SysutilCallbackSlot callbacks[CELL_SYSUTIL_MAX_CALLBACKS];
+    COMPLETION_LOCK();
+    memcpy(callbacks, s_callbacks, sizeof callbacks);
+    COMPLETION_UNLOCK();
+
+    int pending = EXIT_PENDING;
+    for (int slot = 0; slot < CELL_SYSUTIL_MAX_CALLBACKS; ++slot) {
+        if (!callbacks[slot].registered || !callbacks[slot].guest_opd) continue;
+        if (!atomic_compare_exchange_strong_explicit(&s_exit_request, &pending, EXIT_DELIVERED,
+                                                      memory_order_relaxed, memory_order_relaxed))
+            return;
+        printf("[cellSysutil] Delivering shutdown request to the game\n");
+        for (; slot < CELL_SYSUTIL_MAX_CALLBACKS; ++slot)
+            dispatch_sysutil_event(callbacks[slot], CELL_SYSUTIL_REQUEST_EXITGAME, 0);
+        return;
+    }
 }
 
 /* Whether the title actually pumps sysutil. cellMsgDialog needs to know: it
@@ -233,6 +269,7 @@ s32 cellSysutilCheckCallback(void)
           printf("[cellSysutil] CheckCallback: the title pumps sysutil%c", 10);
       }
     }
+    dispatch_exit_request();
     /* Drain the event queue, dispatching each event into guest code via
      * the registered ps3_guest_caller hook. Standard PS3 sysutil callback
      * signature is:
@@ -247,16 +284,10 @@ s32 cellSysutilCheckCallback(void)
         s_event_head = (s_event_head + 1) % SYSUTIL_EVENT_QUEUE_SIZE;
 
         if (e.slot < 0 || e.slot >= CELL_SYSUTIL_MAX_CALLBACKS) continue;
-        if (!s_callbacks[e.slot].registered) continue;
-        if (!s_callbacks[e.slot].guest_opd) continue;
-
-        if (g_ps3_guest_caller) {
-            g_ps3_guest_caller(s_callbacks[e.slot].guest_opd,
-                               (uint64_t)e.status,
-                               (uint64_t)e.param,
-                               (uint64_t)s_callbacks[e.slot].userdata,
-                               0, 0, 0, 0, 0);
-        }
+        COMPLETION_LOCK();
+        const SysutilCallbackSlot callback = s_callbacks[e.slot];
+        COMPLETION_UNLOCK();
+        dispatch_sysutil_event(callback, e.status, e.param);
     }
     return CELL_OK;
 }

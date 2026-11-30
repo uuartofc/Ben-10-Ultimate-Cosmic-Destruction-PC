@@ -683,16 +683,15 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_CLOSE:
         s_d3d.window_closed = 1;
-        DestroyWindow(hwnd);
+        /* The runner continues ticking the guest during its exit callback.
+         * Keep the swap chain's window valid until process teardown. */
+        ShowWindow(hwnd, SW_HIDE);
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
     case WM_KEYDOWN:
-        if (wp == VK_ESCAPE) {
-            s_d3d.window_closed = 1;
-            DestroyWindow(hwnd);
-        }
+        if (wp == VK_ESCAPE) SendMessageA(hwnd, WM_CLOSE, 0, 0);
         return 0;
     }
     return DefWindowProcA(hwnd, msg, wp, lp);

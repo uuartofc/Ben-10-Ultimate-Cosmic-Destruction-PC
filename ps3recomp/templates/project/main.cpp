@@ -54,6 +54,8 @@
  * there is nothing to shim: the 15.6 ms default timer granularity this works
  * around is a Windows problem. */
 #include <timeapi.h>
+extern "C" void cellSysutilRequestExit(void);
+extern "C" int cellSaveDataTryBeginShutdown(void);
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -178,6 +180,19 @@ static void present_guest_frame(void)
     InterlockedIncrement(&g_frames_presented);
 }
 
+#ifdef _WIN32
+static DWORD WINAPI finish_window_shutdown(LPVOID)
+{
+    // Keep the frame clock running while the game handles its exit callback.
+    Sleep(1500);
+    // Allow an in-flight save to finish, then block new save operations.
+    while (!cellSaveDataTryBeginShutdown()) Sleep(20);
+    fprintf(stderr, "[shutdown] closing runner after guest exit grace period\n");
+    TerminateProcess(GetCurrentProcess(), EXIT_SUCCESS);
+    return 0;
+}
+#endif
+
 static DWORD WINAPI frame_clock(LPVOID)
 {
     const char* title = getenv("PS3_TITLE");
@@ -194,9 +209,22 @@ static DWORD WINAPI frame_clock(LPVOID)
     const LONGLONG vblank_period = frequency.QuadPart * 16 / 1000;
     const char* vsync = getenv("D3D12_VSYNC");
     const bool unlocked_present = vsync && strcmp(vsync, "0") == 0;
+#ifdef _WIN32
+    bool closing = false;
+#endif
 
     for (;;) {
         cellGcm_fifo_kick_wait(unlocked_present ? 1 : 4);
+#ifdef _WIN32
+        if (rsx_ok && !closing && rsx_backend_pump() != 0) {
+            closing = true;
+            fprintf(stderr, "[shutdown] game window closed\n");
+            cellSysutilRequestExit();
+            HANDLE shutdown_thread = CreateThread(NULL, 0, finish_window_shutdown, NULL, 0, NULL);
+            if (shutdown_thread) CloseHandle(shutdown_thread);
+            else finish_window_shutdown(NULL);
+        }
+#endif
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
 
@@ -219,7 +247,9 @@ static DWORD WINAPI frame_clock(LPVOID)
             if (cellGcm_take_flip_pending()) present_guest_frame();
             else if (fired && cellGcm_flip_request_count() == 0)
                 rsx_backend_present();
+#ifndef _WIN32
             if (rsx_backend_pump() != 0) rsx_ok = 0;
+#endif
         }
     }
     return 0;

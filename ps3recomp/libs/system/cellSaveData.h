@@ -17,6 +17,11 @@ extern "C" {
 /* Configure committed callback scratch before guest execution. */
 s32 cellSaveData_set_scratch_region(u32 base, u32 size);
 
+#ifdef _WIN32
+/* Stop accepting new save-data transactions and report when active ones are done. */
+int cellSaveDataTryBeginShutdown(void);
+#endif
+
 /* ---------------------------------------------------------------------------
  * Constants
  * -----------------------------------------------------------------------*/

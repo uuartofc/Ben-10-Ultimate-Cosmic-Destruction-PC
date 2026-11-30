@@ -53,6 +53,21 @@
 
 static char s_save_root[1024] = "./gamedata/dev_hdd0/home/00000001/savedata";
 
+#ifdef _WIN32
+static SRWLOCK s_savedata_gate = SRWLOCK_INIT;
+static unsigned s_savedata_active;
+static int s_savedata_shutting_down;
+
+int cellSaveDataTryBeginShutdown(void)
+{
+    AcquireSRWLockExclusive(&s_savedata_gate);
+    s_savedata_shutting_down = 1;
+    const int ready = s_savedata_active == 0;
+    ReleaseSRWLockExclusive(&s_savedata_gate);
+    return ready;
+}
+#endif
+
 /* $PS3_GAMEDATA_ROOT replaces the cwd-relative "./gamedata", so a port can keep
  * the player's saves in one fixed place (e.g. ~/Library/Application Support/...)
  * no matter which directory the game was launched from. */
@@ -842,11 +857,11 @@ static void read_param_sfo(const char* save_path, CellSaveDataSystemFileParam* p
 }
 
 /* Core save/load implementation shared by List/Fixed/Auto variants */
-static s32 savedata_execute(const char* dirName, int is_save,
-                             CellSaveDataSetBuf* setBuf,
-                             CellSaveDataStatCallback funcStat,
-                             CellSaveDataFileCallback funcFile,
-                             void* userdata)
+static s32 savedata_execute_body(const char* dirName, int is_save,
+                                CellSaveDataSetBuf* setBuf,
+                                CellSaveDataStatCallback funcStat,
+                                CellSaveDataFileCallback funcFile,
+                                void* userdata)
 {
     if (!dirName || !funcStat)
         return CELL_SAVEDATA_ERROR_PARAM;
@@ -978,6 +993,31 @@ static s32 savedata_execute(const char* dirName, int is_save,
     printf("[cellSaveData] %s complete for '%s'\n",
            is_save ? "SAVE" : "LOAD", dirName);
     return CELL_OK;
+}
+
+static s32 savedata_execute(const char* dirName, int is_save,
+                            CellSaveDataSetBuf* setBuf,
+                            CellSaveDataStatCallback funcStat,
+                            CellSaveDataFileCallback funcFile,
+                            void* userdata)
+{
+#ifdef _WIN32
+    /* The guest file callback specifies the file operation, even in a load. */
+    AcquireSRWLockExclusive(&s_savedata_gate);
+    const int ready = !s_savedata_shutting_down;
+    if (ready) ++s_savedata_active;
+    ReleaseSRWLockExclusive(&s_savedata_gate);
+    if (!ready) return CELL_SAVEDATA_ERROR_BUSY;
+#endif
+
+    const s32 result = savedata_execute_body(dirName, is_save, setBuf, funcStat, funcFile, userdata);
+
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_savedata_gate);
+    --s_savedata_active;
+    ReleaseSRWLockExclusive(&s_savedata_gate);
+#endif
+    return result;
 }
 
 /* ---------------------------------------------------------------------------
