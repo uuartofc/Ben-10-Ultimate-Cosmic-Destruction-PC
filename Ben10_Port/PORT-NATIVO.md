@@ -56,6 +56,8 @@ A cutscene `romd_a.bik` tem 1.859 quadros a 30 fps. No replay sem comandos duran
 
 Na pré-missão de The Catacombs, o rastreio encontrou cerca de 14 blocos produzidos por segundo, diante dos 187,5 que o mixer consome. Na amostra detalhada, a troca de eventos entre as threads ficava em torno de 0,1 ms e o trabalho entre os eventos executava mais de um milhão de instruções da SPU por bloco. Recompilar o mixer e dois módulos de áudio ainda deixou as lacunas no replay que entrou em Change Forms. Os registros estão em `Ben10_Workspace/evidencias/pre-missao-cadencia`.
 
+O build experimental com `-FmodBlocks` gera blocos nativos de mixagem e decodificação a partir do `EBOOT.elf` local de BLUS30663. O runtime usa o caminho AVX2 quando os bytes do bloco conferem com a imagem em execução. As instruções de controle e os blocos incompatíveis seguem pelo interpretador. A comparação isolada de 1.970 blocos produziu os mesmos registradores, memória local e endereço de execução. A cadência das falas em gameplay ainda precisa ser medida com esse build.
+
 ## Apresentação e seleção de aliens
 
 O perfil otimizado define `D3D12_VSYNC=0`. O DXGI usa intervalo zero no `Present` e habilita tearing quando o driver anuncia suporte. O loop externo do RSX passa a consultar a fila a cada 1 ms nesse perfil. As quatro vinhetas de abertura `cartnet`, `d3`, `papaya` e `havok` têm taxa codificada de 29,97 fps. A entrega das vinhetas em segundo plano ainda varia durante a decodificação. [VSync desligado no DXGI](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/variable-refresh-rate-displays)

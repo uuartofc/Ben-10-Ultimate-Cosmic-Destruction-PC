@@ -415,6 +415,10 @@ static int spu_step(spu_context* ctx, spu_decode_entry* cache)
 }
 
 #ifdef PS3RECOMP_SPU_INTERP_AVX2_STEP
+#ifdef BEN10_FMOD_BLOCKS
+#include "ben10_fmod_blocks.inc"
+#endif
+
 unsigned spu_audio_quantum_avx2(spu_context* ctx, spu_decode_entry* cache, unsigned limit,
                                uint32_t* stopped_pc, int* stopped);
 
@@ -424,6 +428,13 @@ unsigned spu_audio_quantum_avx2(spu_context* ctx, spu_decode_entry* cache, unsig
     unsigned processed = 0;
     *stopped = 0;
     while (processed < limit && ctx->pc != 0xA70u) {
+#ifdef BEN10_FMOD_BLOCKS
+        const unsigned compiled = ben10_fmod_block(ctx, limit - processed);
+        if (compiled) {
+            processed += compiled;
+            continue;
+        }
+#endif
         const uint32_t pc = ctx->pc;
         ++processed;
         if (spu_step(ctx, cache)) {

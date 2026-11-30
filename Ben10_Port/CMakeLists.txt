@@ -35,6 +35,27 @@ add_custom_target(ben10_matrix_spu DEPENDS "${MATRIX_LIFT}" "${MATRIX_REGISTRATI
 
 add_subdirectory("${PS3RECOMP_DIR}/templates/project" runner)
 
+option(BEN10_FMOD_BLOCKS "Build optional native FMOD audio blocks from the local PPU ELF" OFF)
+if(BEN10_FMOD_BLOCKS AND WIN32 AND PS3RECOMP_HAS_MAVX2)
+    set(FMOD_BLOCK_DIR "${CMAKE_CURRENT_BINARY_DIR}/fmod-blocks")
+    set(FMOD_BLOCKS "${FMOD_BLOCK_DIR}/ben10_fmod_blocks.inc")
+    set(FMOD_PREPARE "${CMAKE_CURRENT_SOURCE_DIR}/spu/prepare_fmod_blocks.py")
+    add_custom_command(
+        OUTPUT "${FMOD_BLOCKS}"
+        COMMAND "${Python3_EXECUTABLE}" "${FMOD_PREPARE}" "${BEN10_EBOOT}" "${SDK_TOOLS}" "${FMOD_BLOCKS}"
+        DEPENDS "${FMOD_PREPARE}" "${BEN10_EBOOT}"
+                "${SDK_TOOLS}/find_spu_functions.py" "${SDK_TOOLS}/spu_disasm.py"
+                "${SDK_TOOLS}/spu_lifter.py"
+        VERBATIM
+    )
+    add_custom_target(ben10_fmod_blocks DEPENDS "${FMOD_BLOCKS}")
+    add_dependencies(ps3recomp_runtime ben10_fmod_blocks)
+    set_property(SOURCE "${PS3RECOMP_DIR}/runtime/spu/spu_interp_avx2.c"
+        TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY INCLUDE_DIRECTORIES "${FMOD_BLOCK_DIR}")
+    set_property(SOURCE "${PS3RECOMP_DIR}/runtime/spu/spu_interp_avx2.c"
+        TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY COMPILE_DEFINITIONS BEN10_FMOD_BLOCKS)
+endif()
+
 set(BEN10_BINK_ELF "" CACHE FILEPATH "Local Ben 10 Bink SPU ELF for optional AOT")
 if(BEN10_BINK_ELF)
     set(BINK_DIR "${CMAKE_CURRENT_BINARY_DIR}/bink-spu")

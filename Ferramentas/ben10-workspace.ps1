@@ -9,6 +9,7 @@ param(
     [uint32]$MinimumDraws = 920,
     [string]$RuntimeOutputDirectory,
     [string]$BinkElf,
+    [switch]$FmodBlocks,
     [bool]$UseViewport = $false,
     [bool]$UsePsoCache = $false
 )
@@ -149,6 +150,7 @@ if ($Action -in 'Configure', 'Build') {
         "-DCMAKE_LINKER=$linker", "-DPython3_EXECUTABLE=$python",
         "-DBEN10_RUNTIME_OUTPUT_DIRECTORY=$runtimeOutput",
         "-DBEN10_BINK_ELF=$(if ($BinkElf) { (Resolve-Path -LiteralPath $BinkElf).Path })",
+        "-DBEN10_FMOD_BLOCKS=$(if ($FmodBlocks) {'ON'} else {'OFF'})",
         "-DUSE_VIEWPORT=$(if ($UseViewport) {'ON'} else {'OFF'})",
         "-DUSE_PSO_CACHE=$(if ($UsePsoCache) {'ON'} else {'OFF'})",
         '-DCMAKE_CXX_FLAGS_RELEASE=/Od /DNDEBUG',
