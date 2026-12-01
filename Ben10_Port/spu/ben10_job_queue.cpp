@@ -36,6 +36,7 @@ void ben10_matrix_job_avx2_register_all(void);
 }
 
 void func_000C9130(ppu_context*);
+void ben10_register_ultimate_qte();
 
 namespace {
 constexpr uint64_t matrix_fingerprint = 0x9C5F04DC2D09D696ULL;
@@ -255,6 +256,7 @@ void join(ppu_context* c)
 /* The template runner calls this per-game hook after loading the guest ELF. */
 extern "C" void ps3_load_prx_modules(void)
 {
+    ben10_register_ultimate_qte();
     spu_workload_register_interpreted_async(movie_task_fingerprint, "Ben 10 Bink SPURS task");
 #ifdef BEN10_HAS_BINK_AOT
     const char* bink_aot = std::getenv("BEN10_BINK_AOT");

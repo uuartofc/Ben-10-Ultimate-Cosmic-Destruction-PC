@@ -30,8 +30,11 @@ int main()
         assert(qte.remaining_ms(now) == UltimateQte::step_time_ms);
 
         unsigned sequence = 0;
+        unsigned previous_key = 4;
         for (std::size_t step = 0; step < UltimateQte::step_count; ++step) {
             const auto key = static_cast<unsigned>(qte.prompt());
+            assert(key != previous_key);
+            previous_key = key;
             sequence = sequence * 4 + key;
             assert(qte.completed_steps() == step);
             assert(qte.update(now + 30, 0, true) == Result::Waiting);

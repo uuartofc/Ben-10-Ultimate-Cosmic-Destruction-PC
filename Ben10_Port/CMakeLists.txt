@@ -99,6 +99,8 @@ if(MATRIX_AVX2_LIFT)
         TARGET_DIRECTORY MyGameRecomp APPEND PROPERTY COMPILE_DEFINITIONS BEN10_HAS_MATRIX_AVX2)
 endif()
 
+target_sources(MyGameRecomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gameplay/ultimate_runtime.cpp")
+
 set(BEN10_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" CACHE PATH "Ben 10 executable output")
 option(USE_VIEWPORT "Test immediate viewport updates in the D3D12 backend" OFF)
 option(USE_PSO_CACHE "Test the legacy triangle depth/stencil PSO cache" OFF)

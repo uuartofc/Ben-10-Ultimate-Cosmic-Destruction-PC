@@ -46,11 +46,14 @@ public:
     {
         if (active) return false;
         const auto previous_sequence = sequence;
-        for (auto& button : sequence) button = static_cast<UltimatePrompt>(pick(random));
-        if (attempted && sequence == previous_sequence) {
-            const unsigned old = static_cast<unsigned>(sequence.back());
-            sequence.back() = static_cast<UltimatePrompt>((old + 1u) % 4u);
-        }
+        do {
+            sequence[0] = static_cast<UltimatePrompt>(pick(random));
+            for (std::size_t i = 1; i < sequence.size(); ++i) {
+                const auto previous = static_cast<unsigned>(sequence[i - 1]);
+                const auto other = pick_other(random);
+                sequence[i] = static_cast<UltimatePrompt>(other + (other >= previous));
+            }
+        } while (attempted && sequence == previous_sequence);
         attempted = active = true;
         step = 0;
         previous_buttons = held_buttons & 0xf;
@@ -89,6 +92,7 @@ private:
 
     std::mt19937 random;
     std::uniform_int_distribution<unsigned> pick{0, 3};
+    std::uniform_int_distribution<unsigned> pick_other{0, 2};
     std::array<UltimatePrompt, step_count> sequence{};
     std::size_t step = 0;
     uint64_t prompt_at = 0;

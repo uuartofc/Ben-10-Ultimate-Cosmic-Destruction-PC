@@ -64,6 +64,66 @@
 #define USE_PSO_CACHE 0
 #endif
 
+static volatile LONG s_button_prompt;
+
+void rsx_set_button_prompt(unsigned symbol, unsigned completed, unsigned milliseconds)
+{
+    InterlockedExchange(&s_button_prompt, (LONG)((milliseconds << 8) | (completed << 4) | symbol));
+}
+
+static void draw_button_prompt(ID3D12GraphicsCommandList* commands, D3D12_CPU_DESCRIPTOR_HANDLE target,
+                               unsigned width, unsigned height)
+{
+    const unsigned prompt = (unsigned)InterlockedCompareExchange(&s_button_prompt, 0, 0);
+    const unsigned symbol = prompt & 15;
+    if (!symbol || symbol > 5) return;
+    static const uint8_t glyphs[5][7] = {
+        {0x41, 0x22, 0x14, 0x08, 0x14, 0x22, 0x41},
+        {0x1c, 0x22, 0x41, 0x41, 0x41, 0x22, 0x1c},
+        {0x7f, 0x41, 0x41, 0x41, 0x41, 0x41, 0x7f},
+        {0x08, 0x08, 0x14, 0x14, 0x22, 0x22, 0x7f},
+        {0, 0, 0x22, 0x14, 0x08, 0x14, 0x22},
+    };
+    static const float colors[5][4] = {
+        {0.30f, 0.66f, 1.0f, 1}, {1.0f, 0.30f, 0.35f, 1},
+        {1.0f, 0.47f, 0.85f, 1}, {0.36f, 1.0f, 0.66f, 1},
+        {0.50f, 1.0f, 0.27f, 1},
+    };
+    static const float background[4] = {0.018f, 0.05f, 0.03f, 1};
+    static const float accent[4] = {0.37f, 0.96f, 0.13f, 1};
+    static const float dim[4] = {0.12f, 0.26f, 0.10f, 1};
+    const LONG pixel = height >= 480 ? (LONG)((height + 90) / 180) : 2;
+    const LONG x = (LONG)(width / 2), y = (LONG)(height * 7 / 10);
+    const D3D12_RECT panel = {x - 13 * pixel, y - 8 * pixel, x + 13 * pixel, y + 13 * pixel};
+    commands->lpVtbl->ClearRenderTargetView(commands, target, background, 1, &panel);
+    const D3D12_RECT border = {panel.left, panel.top, panel.right, panel.top + pixel};
+    commands->lpVtbl->ClearRenderTargetView(commands, target, accent, 1, &border);
+
+    D3D12_RECT cells[49];
+    unsigned count = 0;
+    for (int row = 0; row < 7; ++row) {
+        for (int col = 0; col < 7; ++col) {
+            if (!(glyphs[symbol - 1][row] & (0x40 >> col))) continue;
+            const LONG left = x + (col - 3) * pixel;
+            const LONG top = y + (row - 4) * pixel;
+            cells[count++] = (D3D12_RECT){left, top, left + pixel, top + pixel};
+        }
+    }
+    commands->lpVtbl->ClearRenderTargetView(commands, target, colors[symbol - 1], count, cells);
+    if (symbol == 5) return;
+    const unsigned completed = (prompt >> 4) & 15;
+    for (unsigned step = 0; step < 4; ++step) {
+        const LONG left = x - 9 * pixel + (LONG)step * 5 * pixel;
+        const D3D12_RECT mark = {left, y + 6 * pixel, left + 3 * pixel, y + 8 * pixel};
+        commands->lpVtbl->ClearRenderTargetView(commands, target, step < completed ? accent : dim, 1, &mark);
+    }
+    const LONG remaining = (LONG)(prompt >> 8);
+    const D3D12_RECT timer = {x - 10 * pixel, y + 10 * pixel,
+                              x - 10 * pixel + 20 * pixel * remaining / 1400, y + 11 * pixel};
+    if (timer.right > timer.left)
+        commands->lpVtbl->ClearRenderTargetView(commands, target, accent, 1, &timer);
+}
+
 /* ---------------------------------------------------------------------------
  * Constants
  * -----------------------------------------------------------------------*/
@@ -6195,6 +6255,8 @@ skip_dump_consider: ;
     if (!dumping) screen_copy_capture(fi);
     if (s_d3d.postfx.color && present_frame && s_dbg_last_draws && !movie_in_scanout)
         rsx_d3d12_postfx_apply(&s_d3d.postfx, s_d3d.device, s_d3d.cmd_list, s_d3d.render_targets[fi], rtv_handle);
+    if (present_frame && !movie_in_scanout)
+        draw_button_prompt(s_d3d.cmd_list, rtv_handle, s_d3d.width, s_d3d.height);
     if (present_frame && s_d3d.output_targets[fi]) {
         D3D12_CPU_DESCRIPTOR_HANDLE output_rtv = rtv_handle;
         output_rtv.ptr += (SIZE_T)FRAME_COUNT * s_d3d.rtv_descriptor_size;

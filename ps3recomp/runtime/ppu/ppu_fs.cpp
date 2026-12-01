@@ -210,6 +210,14 @@ static char    g_fd_path[FS_MAX][192];   /* guest path per fd (diagnostics) */  
 static DIR*  g_dirs[FS_MAX];
 static char  g_dir_path[FS_MAX][1024];   /* host path per open dir (for readdir stat) */
 
+static const char* s_sdata_guest_path;
+static const char* s_sdata_host_path;
+extern "C" void ppu_fs_set_sdata_override(const char* guest_path, const char* host_path)
+{
+    s_sdata_guest_path = guest_path;
+    s_sdata_host_path = host_path;
+}
+
 static int fd_alloc_file(FILE* f)
 {
     for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i]) { g_files[i] = f; return i; }
@@ -324,6 +332,19 @@ static void cellFsSdataOpen(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
     host_path(hpath, sizeof hpath, gpath);
+    if (s_sdata_host_path && !strcmp(gpath, s_sdata_guest_path)) {
+        FILE* replacement = fopen(s_sdata_host_path, "rb");
+        if (replacement) {
+            const int fd = fd_alloc_file(replacement);
+            if (fd >= 0) {
+                if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
+                ctx->gpr[3] = CELL_OK;
+                fprintf(stderr, "[fs] SdataOpen '%s' -> fd %d (local script override)\n", gpath, fd);
+                return;
+            }
+            fclose(replacement);
+        }
+    }
 
     /* Same NPDRM step cellFsOpen does: an encrypted container is decrypted once
      * into a cache file and that is opened in its place. This used to be a

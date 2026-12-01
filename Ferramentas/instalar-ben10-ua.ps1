@@ -3,7 +3,8 @@ param(
     [string]$RuntimePath,
     [string]$DiscRoot,
     [string]$FirmwareRoot,
-    [string]$EbootPath
+    [string]$EbootPath,
+    [string]$UltimateScriptsPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,6 +58,7 @@ function Install-File([string]$Source, [string]$Destination) {
 }
 
 Require-File $RuntimePath
+if ($UltimateScriptsPath) { Require-File $UltimateScriptsPath }
 Require-File $csc
 Require-File $source
 
@@ -109,6 +111,7 @@ try {
     & $csc @compileArgs
     if ($LASTEXITCODE -ne 0) { throw "Falha ao compilar o lançador ($LASTEXITCODE)." }
 
+    if ($UltimateScriptsPath) { Install-File $UltimateScriptsPath (Join-Path $runtime 'ultimate-globals.ds') }
     Install-File $RuntimePath (Join-Path $runtime 'Ben10Candidate.exe')
     if ([IO.File]::Exists($launcher)) { [IO.File]::Replace($launcherBuild, $launcher, [NullString]::Value) }
     else { [IO.File]::Move($launcherBuild, $launcher) }

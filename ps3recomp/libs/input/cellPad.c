@@ -734,9 +734,11 @@ skip_inject: ;
      *   echo 0x4000 > pad.txt    # CROSS
      *   echo 0x0040 4 > pad.txt  # DOWN for 4 polls (menus auto-repeat a
      *                            # long hold; the default is 40)
+     *   echo 0x0800 4 128 0 > pad.txt  # R1 with the right stick held up
      */
     { static int s_pf = -1; static char pf_path[512];
       static unsigned held_mask = 0; static int held_n = 0;
+      static int held_rx = -1, held_ry = -1;
       if (s_pf < 0) { const char* e = getenv("PAD_FILE");
                       s_pf = (e && *e) ? 1 : 0;
                       if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
@@ -748,8 +750,13 @@ skip_inject: ;
                   if (fgets(buf, sizeof buf, f)) {
                       char* rest;
                       unsigned m = (unsigned)strtoul(buf, &rest, 0);
-                      int n = (int)strtol(rest, 0, 0);
-                      if (m) { held_mask = m; held_n = n > 0 ? n : 40;
+                      int n = (int)strtol(rest, &rest, 0);
+                      int rx, ry;
+                      int has_axes = sscanf(rest, "%d %d", &rx, &ry) == 2 &&
+                                     (unsigned)rx <= 255 && (unsigned)ry <= 255;
+                      if (m || has_axes) { held_mask = m; held_n = n > 0 ? n : 40;
+                               held_rx = has_axes ? rx : -1;
+                               held_ry = has_axes ? ry : -1;
                                printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
                   }
                   fclose(f);
@@ -758,7 +765,12 @@ skip_inject: ;
           }
           if (held_n > 0) { held_n--;
               data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
-              data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
+              data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF);
+              if (held_rx >= 0) {
+                  hs->analog_rx = (u8)held_rx;
+                  hs->analog_ry = (u8)held_ry;
+              }
+          }
       } }
 
     /* Analog sticks */

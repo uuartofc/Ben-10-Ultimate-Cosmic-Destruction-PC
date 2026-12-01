@@ -177,6 +177,9 @@ internal static class Ben10Launcher
         startInfo.EnvironmentVariables["BEN10_AUDIO_DMA_FIFO"] = "1";
         startInfo.EnvironmentVariables["BEN10_AUDIO_STRETCH"] = "1";
         startInfo.EnvironmentVariables["BEN10_BINK_AOT"] = "1";
+        string ultimateScripts = Path.Combine(Path.GetDirectoryName(candidate), "ultimate-globals.ds");
+        if (File.Exists(ultimateScripts))
+            startInfo.EnvironmentVariables["BEN10_ULTIMATE_SCRIPTS"] = ultimateScripts;
         startInfo.EnvironmentVariables.Remove("BEN10_BINK_HIRES_WAIT");
         startInfo.EnvironmentVariables["RSX_VP_STENCIL"] = skipStencil ? "0" : "1";
         if (skipStencil || string.IsNullOrEmpty(startInfo.EnvironmentVariables["RSX_ZETA_TEXTURES"]))

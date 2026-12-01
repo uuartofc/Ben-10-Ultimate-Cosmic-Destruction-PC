@@ -33,6 +33,10 @@ O log do percurso anterior até o HUD registrou `g_sf.ps3` e `scripts/atk_sf.ddf
 - A rotina de câmera `0x0007DFD0` recebe o modo em `r3` e a opção de pular a transição de campo de visão em `r4`. O gerenciador só aplica a mudança em sua atualização, dentro de `0x0007C718`. A câmera fixa precisa do jogador e do personagem ativos.
 - O script do Fogo Fátuo Supremo aplica `SetDamageMultiplier(1.0)` e `SetDamageFactor(0.5)` ao ator retornado pelo jogador. `GetEnergy` e `SetEnergy` usam valores até `1.0`. O custo e o ajuste de dano da versão opcional devem ser aplicados ao ator criado pelo QTE e removidos ao voltar à forma normal.
 
-## Protótipo
+## Teste no executável
 
-`ultimate_qte.h` valida as cinco formas elegíveis, sorteia quatro botões por tentativa, espera 0,9 segundo antes do primeiro aviso e controla a janela de resposta, o erro e o cancelamento. `tests/test_ultimate_qte.cpp` exercita o sorteio, a elegibilidade e a leitura de botões pressionados em vez de mantidos. O protótipo ainda precisa ser integrado à câmera e ao carregamento individual das formas, e testado com o controle, a estamina e o dano em fase.
+Durante a fase, transforme Ben em um dos cinco aliens da tabela e pressione Select no controle ou Tab no teclado. Depois que o modelo e os ataques forem carregados, a câmera aproxima o personagem. Pressione os quatro botões que aparecem, um por vez. No teclado, Z é X, X é Círculo, A é Quadrado e S é Triângulo. Start cancela a sequência e devolve o controle à fase.
+
+O QTE espera 0,9 segundo pelo enquadramento antes de exibir o primeiro aviso. Cada botão tem 1,4 segundo. A sequência muda a cada tentativa e evita botões consecutivos iguais. A transformação bem-sucedida custa 35 pontos percentuais de estamina. O multiplicador de dano de ataque da forma opcional é 0,85. `tests/test_ultimate_qte.cpp` exercita a elegibilidade, o sorteio, a leitura de botões, o tempo e o cancelamento.
+
+Para preparar a atualização, rode `prepare_ultimate_scripts.py` com o `globals.ds.sdat.dec` local e um caminho de saída `ultimate-globals.ds`, então passe o resultado para `instalar-ben10-ua.ps1 -UltimateScriptsPath` junto do executável. O gerador verifica a edição e acrescenta as rotinas do QTE à cópia local, preservando o bytecode das transformações da história. O pacote abre a cópia quando ela acompanha o runtime.
