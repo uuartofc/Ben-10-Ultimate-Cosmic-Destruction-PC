@@ -37,6 +37,8 @@ O log do percurso anterior até o HUD registrou `g_sf.ps3` e `scripts/atk_sf.ddf
 
 Durante a fase, transforme Ben em um dos cinco aliens da tabela e pressione Select no controle ou Tab no teclado. Depois que o modelo e os ataques forem carregados, a câmera aproxima o personagem. Pressione os quatro botões que aparecem, um por vez. No teclado, Z é X, X é Círculo, A é Quadrado e S é Triângulo. Start cancela a sequência e devolve o controle à fase.
 
+O QTE carrega os ícones de controle de `global/gtex_s.ps3` da instalação local. O código chama diretamente as rotinas de transformação da tabela e usa os modelos e arquivos de ataques originais.
+
 O QTE espera 0,9 segundo pelo enquadramento antes de exibir o primeiro aviso. Cada botão tem 1,4 segundo. A sequência muda a cada tentativa e evita botões consecutivos iguais. A transformação bem-sucedida custa 35 pontos percentuais de estamina. O multiplicador de dano de ataque da forma opcional é 0,85. `tests/test_ultimate_qte.cpp` exercita a elegibilidade, o sorteio, a leitura de botões, o tempo e o cancelamento.
 
-Para preparar a atualização, rode `prepare_ultimate_scripts.py` com o `globals.ds.sdat.dec` local e um caminho de saída `ultimate-globals.ds`, então passe o resultado para `instalar-ben10-ua.ps1 -UltimateScriptsPath` junto do executável. O gerador verifica a edição e acrescenta as rotinas do QTE à cópia local, preservando o bytecode das transformações da história. O pacote abre a cópia quando ela acompanha o runtime.
+Para preparar a atualização, rode `prepare_ultimate_scripts.py` com o `globals.ds.sdat.dec` local e um caminho de saída `ultimate-globals.ds`, então passe o resultado para `instalar-ben10-ua.ps1 -UltimateScriptsPath` junto do executável. O arquivo contém o novo código da mecânica e mantém intactas as rotinas originais. O pacote abre a cópia quando ela acompanha o runtime.

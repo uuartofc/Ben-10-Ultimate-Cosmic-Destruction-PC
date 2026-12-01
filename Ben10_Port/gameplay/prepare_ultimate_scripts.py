@@ -8,11 +8,11 @@ import zlib
 
 SOURCE_SHA = "914b17990c53b7d09d41c6e338e071ccf8d2400302689c796520772ab2d2d544"
 FORMS = (
-    (1, "g_usm", "atk_us", "switch_ultspidermonkey"),
-    (2, "g_uhm", "atk_uh", "switch_ulthumongousaur"),
-    (3, "g_uec", "atk_ue", "switch_ultecho"),
-    (4, "g_usf", "atk_uf", "switch_ultswampfire"),
-    (5, "g_ubc", "atk_ub", "switch_ultbigchill"),
+    (1, "g_usm", "atk_us"),
+    (2, "g_uhm", "atk_uh"),
+    (3, "g_uec", "atk_ue"),
+    (4, "g_usf", "atk_uf"),
+    (5, "g_ubc", "atk_ub"),
 )
 
 
@@ -63,18 +63,6 @@ def load(kind, directory, filename, callback):
             method(3, 4, kind, 9, 4, 5))
 
 
-def transform_clone(code, form):
-    instructions = bytearray(code)
-    # Use the same instructions as the original form switch, with only the
-    # operand of its actor-specific outgoing damage setter changed.
-    marker = words(crc("setdamagemultiplier"))
-    at = instructions.index(marker)
-    if instructions[at - 40:at - 36] != struct.pack(">f", 1.0):
-        raise ValueError(f"unexpected damage multiplier in form {form}")
-    instructions[at - 40:at - 36] = struct.pack(">f", 0.85)
-    return number(16, form) + put(16, "preultimateform") + instructions
-
-
 def generate(source):
     if hashlib.sha256(source).hexdigest() != SOURCE_SHA:
         raise ValueError("Os scripts do disco precisam ser da edição BLUS30663 verificada.")
@@ -104,9 +92,12 @@ def generate(source):
     )
     scripts["ben10_ultimate_charge"] = (
         actor() + words(op(6, 1, 9)) + get(10, "ben10_ultimate_energy") +
-        method(1, 0, "setenergy", 9, 2, 2) + stop
+        method(1, 0, "setenergy", 9, 2, 2) +
+        actor() + words(op(6, 1, 9)) + number(10, 0.85) +
+        method(1, 0, "setdamagemultiplier", 9, 2, 2) + stop
     )
-    for form, model, attack, switch in FORMS:
+    scripts["ben10_ultimate_remember"] = get(3, "gCurrentCharacter") + put(3, "preultimateform") + stop
+    for form, model, attack in FORMS:
         model_cb, attack_cb = (f"ben10_ultimate_{kind}_{form}" for kind in ("model", "attack"))
         for callback in (model_cb, attack_cb):
             scripts[callback] = number(3, 1) + put(3, callback + "_ready") + stop
@@ -115,9 +106,6 @@ def generate(source):
             load("loaddata", "global", model, model_cb) +
             load("loaddesc", "global", f"scripts/{attack}.ddf", attack_cb) + stop
         )
-        argc, code = original[crc(switch)]
-        assert argc == 0
-        scripts[f"ben10_ultimate_switch_{form}"] = transform_clone(code, form)
 
     result = bytearray(words(magic, count + len(scripts)) + source[8:])
     for name, code in scripts.items():

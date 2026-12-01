@@ -21,6 +21,12 @@ typedef struct {
     ID3D12Resource* bound_color;
     ID3D12Resource* bound_depth;
     ID3D12Resource* upscale_source;
+    ID3D12RootSignature* prompt_root;
+    ID3D12PipelineState* prompt_pipeline;
+    ID3D12DescriptorHeap* prompt_heap;
+    ID3D12Resource* prompt_texture;
+    ID3D12Resource* prompt_upload;
+    int prompt_init_attempted;
     UINT descriptor_stride;
     UINT width, height;
     UINT lighting_width, lighting_height;
@@ -41,5 +47,8 @@ void rsx_d3d12_postfx_scale_output(rsx_d3d12_postfx* fx, ID3D12Device* device,
                             ID3D12GraphicsCommandList* cmd, ID3D12Resource* source,
                             ID3D12Resource* target, D3D12_CPU_DESCRIPTOR_HANDLE rtv);
 void rsx_d3d12_postfx_release(rsx_d3d12_postfx* fx);
+void rsx_d3d12_postfx_prompt(rsx_d3d12_postfx* fx, ID3D12Device* device,
+                           ID3D12GraphicsCommandList* cmd, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                           UINT width, UINT height, UINT symbol);
 
 #endif

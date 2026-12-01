@@ -14,7 +14,7 @@
 extern "C" int32_t cellSysutilCheckCallback(void);
 extern "C" void ps3_hle_register_ctx(uint32_t, const char*, void (*)(ppu_context*));
 extern "C" void ppu_fs_set_sdata_override(const char*, const char*);
-extern "C" void rsx_set_button_prompt(unsigned symbol, unsigned completed, unsigned milliseconds);
+extern "C" void rsx_set_button_prompt(unsigned symbol);
 extern "C" uint64_t ppu_guest_call(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t,
                                     uint64_t, uint64_t, uint64_t, uint64_t);
 
@@ -63,13 +63,18 @@ uint32_t id(const char* name)
     return ~crc;
 }
 
-uint32_t lookup(const char* name)
+uint32_t lookup(uint32_t name)
 {
     if (!vm_read32(vm_globals)) return 0;
-    return static_cast<uint32_t>(ppu_guest_call(lookup_opd, id(name), 0, 0, 0, 0, 0, 0, 0));
+    return static_cast<uint32_t>(ppu_guest_call(lookup_opd, name, 0, 0, 0, 0, 0, 0, 0));
 }
 
-bool run(const char* name)
+uint32_t lookup(const char* name)
+{
+    return lookup(id(name));
+}
+
+bool run(uint32_t name)
 {
     const uint32_t typed = lookup(name);
     if (!typed || vm_read16(typed) != 5) return false;
@@ -77,6 +82,11 @@ bool run(const char* name)
     if (!closure) return false;
     ppu_guest_call(invoke_opd, closure, 0, UINT64_MAX, 0, 0, 0, 0, 0);
     return true;
+}
+
+bool run(const char* name)
+{
+    return run(id(name));
 }
 
 bool number(const char* name, float& out)
@@ -156,8 +166,16 @@ void frame_player()
     ppu_guest_call(camera_opd, fixed_camera, 0, 0, 0, 0, 0, 0, 0);
 }
 
+void clear_prompt()
+{
+    if (!last_prompt) return;
+    rsx_set_button_prompt(0);
+    last_prompt = 0;
+}
+
 void reset()
 {
+    clear_prompt();
     if (camera_manager && camera_manager == vm_read32(manager_global) &&
         vm_read32(camera_manager + 0x6c) == original_camera &&
         vm_read32(camera_manager + 0x64) == qte_camera) {
@@ -171,10 +189,8 @@ void reset()
         }
     }
     camera_manager = camera_player = original_camera = qte_camera = 0;
-    rsx_set_button_prompt(0, 0, 0);
     state = State::Idle;
     consume_buttons = false;
-    last_prompt = 0;
 }
 
 uint8_t face_buttons()
@@ -207,7 +223,6 @@ void update()
         if (!run(name_for("load").c_str())) return;
         state = State::Loading;
         timeout = now + 10000;
-        rsx_set_button_prompt(5, 0, 0);
         std::fprintf(stderr, "[ultimate] waiting for form %u resources\n", current);
     }
     if (state == State::Loading) {
@@ -235,23 +250,23 @@ void update()
             return reset();
         }
         if (result == UltimateQte::Result::Completed) {
+            clear_prompt();
             float energy;
             if (!eligible(energy)) return reset();
             energy_at_switch = energy - stamina_cost;
-            if (!run(name_for("switch").c_str())) return reset();
+            if (!run("ben10_ultimate_remember") || !run(form->transform_script)) return reset();
             state = State::Transforming;
             timeout = now + 2000;
-        } else {
-            unsigned symbol = qte.prompt_visible(now) ? static_cast<unsigned>(qte.prompt()) + 1 : 5;
+        } else if (qte.prompt_visible(now)) {
+            const unsigned symbol = static_cast<unsigned>(qte.prompt()) + 1;
             const unsigned progress = static_cast<unsigned>(qte.completed_steps());
             const unsigned prompt = symbol + progress * 8;
-            if (symbol < 5 && last_prompt != prompt) {
+            if (last_prompt != prompt) {
+                rsx_set_button_prompt(symbol);
                 last_prompt = prompt;
                 if (std::getenv("BEN10_ULTIMATE_TRACE"))
                     std::fprintf(stderr, "[ultimate] prompt %u step %u\n", symbol, progress);
             }
-            rsx_set_button_prompt(symbol, progress,
-                                  static_cast<unsigned>(qte.remaining_ms(now)));
         }
     }
     if (state == State::Transforming) {

@@ -2,7 +2,9 @@
 
 #include "rsx_d3d12_postfx.h"
 #include <d3dcompiler.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Full-screen triangle, with no vertex buffer. */
@@ -258,6 +260,11 @@ static const char resolve_shader[] = FRAME_SHADER_INPUTS
 
 void rsx_d3d12_postfx_release(rsx_d3d12_postfx* fx)
 {
+    if (fx->prompt_upload) fx->prompt_upload->lpVtbl->Release(fx->prompt_upload);
+    if (fx->prompt_texture) fx->prompt_texture->lpVtbl->Release(fx->prompt_texture);
+    if (fx->prompt_heap) fx->prompt_heap->lpVtbl->Release(fx->prompt_heap);
+    if (fx->prompt_pipeline) fx->prompt_pipeline->lpVtbl->Release(fx->prompt_pipeline);
+    if (fx->prompt_root) fx->prompt_root->lpVtbl->Release(fx->prompt_root);
     if (fx->scene) fx->scene->lpVtbl->Release(fx->scene);
     if (fx->light_source) fx->light_source->lpVtbl->Release(fx->light_source);
     if (fx->lighting) fx->lighting->lpVtbl->Release(fx->lighting);
@@ -310,7 +317,7 @@ static HRESULT create_root_signature(ID3D12Device* device, ID3D12RootSignature**
 
 static HRESULT create_pipeline(ID3D12Device* device, ID3D12RootSignature* root, ID3DBlob* vs,
     const char* shader, size_t length, const char* name, const D3D_SHADER_MACRO* macros,
-    DXGI_FORMAT format, ID3D12PipelineState** out)
+    DXGI_FORMAT format, int alpha, ID3D12PipelineState** out)
 {
     ID3DBlob* ps = NULL;
     ID3DBlob* errors = NULL;
@@ -328,6 +335,16 @@ static HRESULT create_pipeline(ID3D12Device* device, ID3D12RootSignature* root, 
     pipeline.PS = (D3D12_SHADER_BYTECODE){ps->lpVtbl->GetBufferPointer(ps), ps->lpVtbl->GetBufferSize(ps)};
     pipeline.SampleMask = UINT_MAX;
     pipeline.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    if (alpha) {
+        D3D12_RENDER_TARGET_BLEND_DESC* blend = &pipeline.BlendState.RenderTarget[0];
+        blend->BlendEnable = TRUE;
+        blend->SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        blend->DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        blend->BlendOp = D3D12_BLEND_OP_ADD;
+        blend->SrcBlendAlpha = D3D12_BLEND_ONE;
+        blend->DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        blend->BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    }
     pipeline.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     pipeline.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     pipeline.RasterizerState.DepthClipEnable = TRUE;
@@ -405,7 +422,7 @@ HRESULT rsx_d3d12_postfx_init(rsx_d3d12_postfx* fx, ID3D12Device* device,
     const DXGI_FORMAT source_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (aa_quality || style) {
         hr = create_pipeline(device, fx->root, vs, pixel_shader, sizeof pixel_shader - 1,
-                            "postfx_composite", macros, color_format, &fx->pipeline);
+                            "postfx_composite", macros, color_format, 0, &fx->pipeline);
         if (FAILED(hr)) goto done;
         hr = device->lpVtbl->CreateDescriptorHeap(device, &heap, &IID_ID3D12DescriptorHeap, (void**)&fx->heap);
         if (FAILED(hr)) goto done;
@@ -417,10 +434,10 @@ HRESULT rsx_d3d12_postfx_init(rsx_d3d12_postfx* fx, ID3D12Device* device,
 
     if (style) {
         hr = create_pipeline(device, fx->root, vs, light_source_shader, sizeof light_source_shader - 1,
-                            "postfx_light_source", NULL, source_format, &fx->light_source_pipeline);
+                            "postfx_light_source", NULL, source_format, 0, &fx->light_source_pipeline);
         if (FAILED(hr)) goto done;
         hr = create_pipeline(device, fx->root, vs, lighting_shader, sizeof lighting_shader - 1,
-                             "postfx_lighting", NULL, color_format, &fx->lighting_pipeline);
+                            "postfx_lighting", NULL, color_format, 0, &fx->lighting_pipeline);
         if (FAILED(hr)) goto done;
         hr = create_texture(device, fx->lighting_width, fx->lighting_height, color_format,
                             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, &fx->lighting);
@@ -458,7 +475,7 @@ HRESULT rsx_d3d12_postfx_init(rsx_d3d12_postfx* fx, ID3D12Device* device,
         const int resolve = width > output_width && height > output_height;
         hr = create_pipeline(device, fx->root, vs, resolve ? resolve_shader : upscale_shader,
                              resolve ? sizeof resolve_shader - 1 : sizeof upscale_shader - 1,
-                             resolve ? "resolve_ssaa" : "upscale_spatial", NULL, color_format, &fx->upscale_pipeline);
+                             resolve ? "resolve_ssaa" : "upscale_spatial", NULL, color_format, 0, &fx->upscale_pipeline);
         if (FAILED(hr)) goto done;
         hr = device->lpVtbl->CreateDescriptorHeap(device, &heap, &IID_ID3D12DescriptorHeap, (void**)&fx->upscale_heap);
         if (FAILED(hr)) goto done;
@@ -480,6 +497,168 @@ static D3D12_RESOURCE_BARRIER transition(ID3D12Resource* resource,
     barrier.Transition = (D3D12_RESOURCE_TRANSITION_BARRIER){
         resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
     return barrier;
+}
+
+enum { PROMPT_SIZE = 128, PROMPT_COUNT = 4, PROMPT_BYTES = PROMPT_SIZE * PROMPT_SIZE };
+
+static uint32_t read_be_word(const uint8_t* p)
+{
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static int read_prompt_textures(void* pixels)
+{
+    const char* root = getenv("PS3_VFS_ROOT");
+    char path[4096];
+    if (!root) return 0;
+    int length = snprintf(path, sizeof path, "%s/PS3_GAME/USRDIR/global/gtex_s.ps3", root);
+    if (length < 0 || length >= (int)sizeof path) return 0;
+    FILE* archive = fopen(path, "rb");
+    if (!archive) return 0;
+
+    /* The BLUS30663 vaps index points into the data section at 0xb80.
+     * The four face buttons occupy the first BC3 mip of these entries. */
+    static const uint32_t ids[PROMPT_COUNT] = {0x927f8aea, 0xd5dff03a, 0xe8bfd98a, 0x5a9f059a};
+    uint8_t header[12], entry[12];
+    unsigned found = 0;
+    if (fread(header, 1, sizeof header, archive) == sizeof header &&
+        memcmp(header, "vaps", 4) == 0 && read_be_word(header + 4) == 0x10003 &&
+        read_be_word(header + 8) == 166) {
+        for (unsigned i = 0; i < 166 && found != 15; ++i) {
+            if (fseek(archive, 0x2e0 + i * sizeof entry, SEEK_SET) ||
+                fread(entry, 1, sizeof entry, archive) != sizeof entry)
+                break;
+            for (unsigned slot = 0; slot < PROMPT_COUNT; ++slot) {
+                if (read_be_word(entry) != ids[slot]) continue;
+                const uint32_t offset = read_be_word(entry + 8);
+                if (read_be_word(entry + 4) == 0x04005080u && offset < 0x1a3b900u &&
+                    !fseek(archive, 0xb80 + offset, SEEK_SET) &&
+                    fread((uint8_t*)pixels + slot * PROMPT_BYTES, 1, PROMPT_BYTES, archive) == PROMPT_BYTES)
+                    found |= 1u << slot;
+                break;
+            }
+        }
+    }
+    fclose(archive);
+    return found == 15;
+}
+
+static HRESULT init_prompt(rsx_d3d12_postfx* fx, ID3D12Device* device,
+                           ID3D12GraphicsCommandList* cmd)
+{
+    static const char shader[] =
+        "Texture2DArray<float4> icons : register(t0);\n"
+        "SamplerState bilinear : register(s0);\n"
+        "cbuffer Prompt : register(b0) { float2 origin; float scale; float icon; };\n"
+        "float4 main(float4 p : SV_Position) : SV_Target {\n"
+        "    return icons.Sample(bilinear, float3((p.xy - origin) * scale, icon));\n"
+        "}\n";
+    HRESULT hr = create_root_signature(device, &fx->prompt_root);
+    if (FAILED(hr)) return hr;
+    ID3DBlob* vs = NULL;
+    hr = D3DCompile(vertex_shader, sizeof vertex_shader - 1, "prompt_vs", NULL, NULL,
+                    "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs, NULL);
+    if (FAILED(hr)) return hr;
+    hr = create_pipeline(device, fx->prompt_root, vs, shader, sizeof shader - 1,
+                         "controller_prompt", NULL, DXGI_FORMAT_R8G8B8A8_UNORM, 1,
+                         &fx->prompt_pipeline);
+    vs->lpVtbl->Release(vs);
+    if (FAILED(hr)) return hr;
+
+    const D3D12_HEAP_PROPERTIES upload_heap = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
+    D3D12_RESOURCE_DESC upload = {0};
+    upload.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    upload.Width = PROMPT_COUNT * PROMPT_BYTES;
+    upload.Height = upload.DepthOrArraySize = upload.MipLevels = upload.SampleDesc.Count = 1;
+    upload.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    hr = device->lpVtbl->CreateCommittedResource(device, &upload_heap, D3D12_HEAP_FLAG_NONE,
+        &upload, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&fx->prompt_upload);
+    if (FAILED(hr)) return hr;
+    void* pixels = NULL;
+    const D3D12_RANGE no_reads = {0, 0};
+    hr = fx->prompt_upload->lpVtbl->Map(fx->prompt_upload, 0, &no_reads, &pixels);
+    if (FAILED(hr)) return hr;
+    const int loaded = read_prompt_textures(pixels);
+    fx->prompt_upload->lpVtbl->Unmap(fx->prompt_upload, 0, NULL);
+    if (!loaded) return HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+
+    const D3D12_HEAP_PROPERTIES texture_heap = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
+    D3D12_RESOURCE_DESC texture = {0};
+    texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texture.Width = texture.Height = PROMPT_SIZE;
+    texture.DepthOrArraySize = PROMPT_COUNT;
+    texture.MipLevels = texture.SampleDesc.Count = 1;
+    texture.Format = DXGI_FORMAT_BC3_UNORM;
+    hr = device->lpVtbl->CreateCommittedResource(device, &texture_heap, D3D12_HEAP_FLAG_NONE,
+        &texture, D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&fx->prompt_texture);
+    if (FAILED(hr)) return hr;
+    const D3D12_DESCRIPTOR_HEAP_DESC heap = {
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0
+    };
+    hr = device->lpVtbl->CreateDescriptorHeap(device, &heap, &IID_ID3D12DescriptorHeap, (void**)&fx->prompt_heap);
+    if (FAILED(hr)) return hr;
+    D3D12_CPU_DESCRIPTOR_HANDLE handle;
+    fx->prompt_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(fx->prompt_heap, &handle);
+    D3D12_SHADER_RESOURCE_VIEW_DESC view = {0};
+    view.Format = texture.Format;
+    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    view.Texture2DArray.MipLevels = 1;
+    view.Texture2DArray.ArraySize = PROMPT_COUNT;
+    device->lpVtbl->CreateShaderResourceView(device, fx->prompt_texture, &view, handle);
+    const UINT stride = device->lpVtbl->GetDescriptorHandleIncrementSize(device, heap.Type);
+    for (UINT slot = 1; slot < heap.NumDescriptors; ++slot)
+        write_view(device, fx->prompt_heap, stride, slot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM);
+
+    D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
+    src.pResource = fx->prompt_upload;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){
+        DXGI_FORMAT_BC3_UNORM, PROMPT_SIZE, PROMPT_SIZE, 1, PROMPT_SIZE / 4 * 16
+    };
+    dst.pResource = fx->prompt_texture;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    for (UINT slot = 0; slot < PROMPT_COUNT; ++slot) {
+        src.PlacedFootprint.Offset = slot * PROMPT_BYTES;
+        dst.SubresourceIndex = slot;
+        cmd->lpVtbl->CopyTextureRegion(cmd, &dst, 0, 0, 0, &src, NULL);
+    }
+    const D3D12_RESOURCE_BARRIER ready = transition(fx->prompt_texture,
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    cmd->lpVtbl->ResourceBarrier(cmd, 1, &ready);
+    fprintf(stderr, "[ultimate] loaded four original controller textures\n");
+    return S_OK;
+}
+
+void rsx_d3d12_postfx_prompt(rsx_d3d12_postfx* fx, ID3D12Device* device,
+                           ID3D12GraphicsCommandList* cmd, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                           UINT width, UINT height, UINT symbol)
+{
+    if (!symbol || symbol > PROMPT_COUNT || height < 9) return;
+    if (!fx->prompt_init_attempted) {
+        fx->prompt_init_attempted = 1;
+        HRESULT hr = init_prompt(fx, device, cmd);
+        if (FAILED(hr)) fprintf(stderr, "[ultimate] controller textures unavailable (0x%08lX)\n", hr);
+    }
+    if (!fx->prompt_heap) return;
+
+    const LONG size = (LONG)height / 9;
+    const LONG x = ((LONG)width - size) / 2, y = (LONG)height * 3 / 5;
+    const D3D12_VIEWPORT viewport = {(float)x, (float)y, (float)size, (float)size, 0, 1};
+    const D3D12_RECT bounds = {x, y, x + size, y + size};
+    const float constants[] = {(float)x, (float)y, 1.f / (float)size, (float)(symbol - 1)};
+    D3D12_GPU_DESCRIPTOR_HANDLE texture;
+    fx->prompt_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(fx->prompt_heap, &texture);
+    cmd->lpVtbl->SetDescriptorHeaps(cmd, 1, &fx->prompt_heap);
+    cmd->lpVtbl->SetGraphicsRootSignature(cmd, fx->prompt_root);
+    cmd->lpVtbl->SetGraphicsRootDescriptorTable(cmd, 0, texture);
+    cmd->lpVtbl->SetGraphicsRoot32BitConstants(cmd, 1, 4, constants, 0);
+    cmd->lpVtbl->SetPipelineState(cmd, fx->prompt_pipeline);
+    cmd->lpVtbl->OMSetRenderTargets(cmd, 1, &rtv, FALSE, NULL);
+    cmd->lpVtbl->RSSetViewports(cmd, 1, &viewport);
+    cmd->lpVtbl->RSSetScissorRects(cmd, 1, &bounds);
+    cmd->lpVtbl->IASetPrimitiveTopology(cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmd->lpVtbl->DrawInstanced(cmd, 3, 1, 0, 0);
 }
 
 static void draw_fullscreen(ID3D12GraphicsCommandList* cmd, ID3D12PipelineState* pipeline,
