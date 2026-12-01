@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__SSE4_1__)
+#include <smmintrin.h>
+#endif
+
 float rsx_rd_bef(const u8* p)
 {
     u32 w; memcpy(&w, p, 4);
@@ -34,6 +38,35 @@ static inline int ignore_vertex_frequency(void)
 
 static void fetch_components(u32 type, u32 n, const u8* p, float out[4])
 {
+#if defined(__SSE4_1__)
+    if (type == 2 && n >= 3) {
+        const __m128i swap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4,
+                                          11, 10, 9, 8, 15, 14, 13, 12);
+        if (n == 4) {
+            __m128i words = _mm_loadu_si128((const __m128i*)p);
+            _mm_storeu_ps(out, _mm_castsi128_ps(_mm_shuffle_epi8(words, swap)));
+        } else {
+            // Read exactly three components and leave the constant W untouched.
+            u32 last;
+            memcpy(&last, p + 8, sizeof(last));
+            __m128i words = _mm_insert_epi32(_mm_loadl_epi64((const __m128i*)p), (int)last, 2);
+            words = _mm_shuffle_epi8(words, swap);
+            _mm_storel_epi64((__m128i*)out, words);
+            last = (u32)_mm_extract_epi32(words, 2);
+            memcpy(out + 2, &last, sizeof(last));
+        }
+        return;
+    }
+    if (n == 4 && (type == 4 || type == 7)) {
+        u32 packed;
+        memcpy(&packed, p, sizeof(packed));
+        __m128i bytes = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)packed));
+        __m128 values = _mm_cvtepi32_ps(bytes);
+        if (type == 4) values = _mm_div_ps(values, _mm_set1_ps(255.0f));
+        _mm_storeu_ps(out, values);
+        return;
+    }
+#endif
     switch (type) {
     case 2: /* CELL_GCM_VERTEX_F: float32 BE */
         for (u32 k = 0; k < n; k++) out[k] = rsx_rd_bef(p + k * 4);
