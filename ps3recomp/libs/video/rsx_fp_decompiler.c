@@ -213,8 +213,9 @@ static u64 fp_hash_bytes(const void* data, u32 size, u64 hash)
     return hash;
 }
 
-u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
+u64 rsx_fp_scan_structure(const u8* ucode, u32 max_bytes, u64 seed, u32* size)
 {
+    *size = 0;
     if (!ucode)
         return 0;
     static const u32 structural_tag = 0x31535046u; /* "FPS1" */
@@ -238,6 +239,7 @@ u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
             off += 16;
         }
         if (w0 & FP_END) {
+            *size = off;
             hash = fp_hash_bytes(
                 &instruction_count, sizeof(instruction_count), hash);
             hash = fp_hash_bytes(
@@ -246,6 +248,12 @@ u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
         }
     }
     return 0;
+}
+
+u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
+{
+    u32 size;
+    return rsx_fp_scan_structure(ucode, max_bytes, seed, &size);
 }
 
 u64 rsx_fp_literal_source_hash(

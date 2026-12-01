@@ -158,6 +158,8 @@ int rsx_fp_copy_constants(
  * order are hashed; inline CONST payload bytes are skipped. Returns zero for
  * malformed input. */
 u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed);
+/* Returns the matching size from the same scan, or zero size on invalid input. */
+u64 rsx_fp_scan_structure(const u8* ucode, u32 max_bytes, u64 seed, u32* size);
 
 /* Hash the exact legacy HLSL literal spellings (%g) for a program while also
  * retaining structural identity. This is intended for aggregate diagnostics;

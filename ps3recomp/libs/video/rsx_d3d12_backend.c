@@ -2767,9 +2767,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     if (ctrl_auto < 0) ctrl_auto = getenv("RSX_FP_CTRL_AUTO") ? 1 : 0;
     const u32 fp_control = ctrl_auto ? RSX_FP_CTRL_AUTO : fp_effective_control(shader_control);
     const u8* program = vm_base + off;
-    u32 usz = rsx_fp_program_size(program, VP_FP_SCAN_BYTES);
-    if (usz == 0) usz = VP_FP_SCAN_BYTES;
-    s_perf_pso_hashbytes += (int)usz;
+    u32 usz = 0;
     static int buffer_enabled = -1;
     if (buffer_enabled < 0) {
         const char* flag = getenv("FP_CONSTBUF");
@@ -2778,8 +2776,11 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     /* Inline values may be excluded from the key only for a shader that
      * actually reads them from b1. Invalid structural scans use literal mode. */
     const u64 code_hash = buffer_enabled && s_d3d.vp_fpcb_mapped
-        ? rsx_fp_structural_hash(program, usz, 14695981039346656037ull) : 0;
+        ? rsx_fp_scan_structure(program, VP_FP_SCAN_BYTES, 14695981039346656037ull, &usz) : 0;
     const int buffered = code_hash != 0;
+    if (!usz) usz = rsx_fp_program_size(program, VP_FP_SCAN_BYTES);
+    if (!usz) usz = VP_FP_SCAN_BYTES;
+    s_perf_pso_hashbytes += (int)usz;
     const u64 uhash = buffered ? code_hash : fp_bytecode_hash(program, usz);
 
     s_perf_pso_calls++;
@@ -4373,7 +4374,15 @@ static void vp_bind_samplers(const D3D12DrawRecord* draw)
             };
         }
     }
-    const u64 hash = fp_bytecode_hash((const u8*)entries, sizeof entries);
+    /* Equality is checked on the complete key below. This hash is local to the
+     * sampler table and can consume the key in 64-bit words. */
+    u64 hash = 14695981039346656037ull;
+    _Static_assert(sizeof entries % sizeof(u64) == 0, "complete sampler key words");
+    for (size_t i = 0; i < sizeof entries; i += sizeof(u64)) {
+        u64 word;
+        memcpy(&word, (const u8*)entries + i, sizeof word);
+        hash = (hash ^ word) * 1099511628211ull;
+    }
     u32 slot = 0;
     while (slot < s_d3d.sampler_table_count &&
            (s_d3d.sampler_tables[slot].hash != hash ||
